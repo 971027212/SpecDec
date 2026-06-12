@@ -24,6 +24,7 @@ models/
 
 # Large or transient experiment outputs
 experiments/
+reports/
 runs/
 outputs/
 transfer/
