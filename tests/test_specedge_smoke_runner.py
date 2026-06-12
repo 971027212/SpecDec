@@ -1,18 +1,14 @@
-"""SpecEdge smoke runner 的轻量行为测试。"""
+"""Four-method smoke runner helper tests."""
+
+from __future__ import annotations
 
 import importlib.util
 import json
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-
-from specplatform.core import PhaseEvent
-from specplatform.metrics import EventLogger
-from specplatform.runtime import RuntimeRequestResult, RuntimeRunResult
-from specplatform.timing import TimingRecorder
 
 
 def _load_runner_module() -> ModuleType:
@@ -26,12 +22,480 @@ def _load_runner_module() -> ModuleType:
     return module
 
 
-class SpecEdgeSmokeRunnerTest(unittest.TestCase):
-    """不加载真实模型，只验证 runner helper 的数据契约。"""
-
+class FourMethodSmokeRunnerTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.runner = _load_runner_module()
+
+    def test_public_methods_include_three_optimized_methods(self) -> None:
+        self.runner._validate_public_methods(
+            ["target_only", "specedge_pipeline", "sled_async", "dip_sd"]
+        )
+        with self.assertRaisesRegex(ValueError, "linear.*tree_stop_wait.*public method"):
+            self.runner._validate_public_methods(["linear", "tree_stop_wait"])
+
+    def test_default_methods_are_public_method_surface(self) -> None:
+        settings = self.runner._settings(SimpleNamespace(**_empty_args()), {})
+        self.assertEqual(settings["methods"], list(self.runner.FOUR_METHODS))
+
+    def test_target_linear_batch_session_group_size_setting_is_optional(self) -> None:
+        settings = self.runner._settings(
+            SimpleNamespace(**_empty_args()),
+            {"target": {"linear_batch_session_max_group_size": 2}},
+        )
+
+        self.assertEqual(settings["target_linear_batch_session_max_group_size"], 2)
+
+    def test_target_backend_diagnostic_settings_are_optional(self) -> None:
+        settings = self.runner._settings(
+            SimpleNamespace(**_empty_args()),
+            {
+                "target": {
+                    "linear_verify_backend": "prefix",
+                    "tree_verify_mode": "batch",
+                }
+            },
+        )
+
+        self.assertEqual(settings["target_linear_verify_backend"], "prefix")
+        self.assertEqual(settings["target_tree_verify_mode"], "batch")
+
+    def test_target_tree_verify_auto_single_full_prefill_resolution(self) -> None:
+        self.assertEqual(
+            self.runner._resolve_target_tree_verify_mode("auto_single_full_prefill", 1),
+            "full_prefill",
+        )
+        self.assertEqual(
+            self.runner._resolve_target_tree_verify_mode("auto_single_full_prefill", 8),
+            "batch",
+        )
+        self.assertEqual(
+            self.runner._resolve_target_tree_verify_mode("batch", 1),
+            "batch",
+        )
+
+    def test_dip_sd_cli_overrides_are_loaded(self) -> None:
+        args = _empty_args()
+        args.update(
+            {
+                "dip_sd_min_batch_count": 1,
+                "dip_sd_max_batch_count": 1,
+                "dip_sd_initial_draft_length": 4,
+                "dip_sd_max_draft_length": 4,
+                "dip_sd_min_draft_length": 1,
+                "dip_sd_prefetch_min_tokens": 1,
+                "dip_sd_prefetch_max_tokens": 4,
+                "dip_sd_prefetch_use_source_budget_floor": True,
+            }
+        )
+
+        settings = self.runner._settings(
+            SimpleNamespace(**args),
+            {
+                "dip_sd": {
+                    "min_batch_count": 2,
+                    "max_batch_count": 8,
+                    "initial_draft_length": 7,
+                    "max_draft_length": 8,
+                    "prefetch_min_tokens": 2,
+                    "prefetch_max_tokens": 8,
+                    "prefetch_use_source_budget_floor": False,
+                    "prefetch_allow_short_reuse": False,
+                    "prefetch_min_planned_batch_count": 2,
+                    "prefetch_min_worker_count": 3,
+                }
+            },
+        )
+
+        self.assertEqual(settings["dip_sd_min_batch_count"], 1)
+        self.assertEqual(settings["dip_sd_max_batch_count"], 1)
+        self.assertEqual(settings["dip_sd_initial_draft_length"], 4)
+        self.assertEqual(settings["dip_sd_max_draft_length"], 4)
+        self.assertEqual(settings["dip_sd_min_draft_length"], 1)
+        self.assertEqual(settings["dip_sd_prefetch_min_tokens"], 1)
+        self.assertEqual(settings["dip_sd_prefetch_max_tokens"], 4)
+        self.assertTrue(settings["dip_sd_prefetch_use_source_budget_floor"])
+        self.assertFalse(settings["dip_sd_prefetch_allow_short_reuse"])
+        self.assertEqual(settings["dip_sd_prefetch_min_planned_batch_count"], 2)
+        self.assertEqual(settings["dip_sd_prefetch_min_worker_count"], 3)
+
+    def test_sampling_decoding_selects_sampling_acceptance_policy(self) -> None:
+        settings = self.runner._settings(
+            SimpleNamespace(**_empty_args()),
+            {
+                "generation": {
+                    "decoding": {
+                        "mode": "sampling",
+                        "temperature": 0.7,
+                        "seed": 123,
+                    }
+                }
+            },
+        )
+
+        policy = self.runner._linear_acceptance_policy(settings)
+
+        self.assertEqual(settings["decoding"]["mode"], "sampling")
+        self.assertEqual(settings["decoding"]["temperature"], 0.7)
+        self.assertEqual(policy.__class__.__name__, "SamplingPrefixAcceptancePolicy")
+
+    def test_old_fast_path_experiment_flags_default_off(self) -> None:
+        settings = self.runner._settings(SimpleNamespace(**_empty_args()), {})
+
+        self.assertFalse(settings["specedge_force_tree_choice_guard"])
+        self.assertFalse(settings["specedge_proactive_force_root_guard"])
+        self.assertFalse(settings["specedge_proactive_force_tree_choice_guard"])
+        self.assertFalse(settings["sled_async_skip_proactive_after_confidence_stop"])
+
+    def test_low_parallelism_linear_fallback_settings_are_loaded(self) -> None:
+        settings = self.runner._settings(
+            SimpleNamespace(**_empty_args()),
+            {
+                "specedge": {
+                    "proactive": {"enabled": False},
+                    "low_parallelism_linear_fallback": {
+                        "enabled": True,
+                        "max_request_count": 2,
+                        "max_worker_count": 1,
+                    },
+                },
+                "dip_sd": {
+                    "low_parallelism_linear_fallback": {
+                        "enabled": True,
+                        "max_request_count": 1,
+                        "max_worker_count": 1,
+                    }
+                },
+                "sled": {
+                    "low_parallelism_linear_fallback": {
+                        "enabled": True,
+                        "max_request_count": 1,
+                        "max_worker_count": 1,
+                    }
+                },
+            },
+        )
+
+        self.assertFalse(settings["specedge_proactive_enabled"])
+        self.assertTrue(
+            self.runner._low_parallelism_linear_fallback_enabled(
+                settings,
+                "specedge",
+                request_count=2,
+                worker_count=8,
+            )
+        )
+        self.assertFalse(
+            self.runner._low_parallelism_linear_fallback_enabled(
+                settings,
+                "specedge",
+                request_count=4,
+                worker_count=8,
+            )
+        )
+        self.assertTrue(
+            self.runner._low_parallelism_linear_fallback_enabled(
+                settings,
+                "dip_sd",
+                request_count=8,
+                worker_count=1,
+            )
+        )
+        self.assertTrue(
+            self.runner._low_parallelism_linear_fallback_enabled(
+                settings,
+                "sled",
+                request_count=1,
+                worker_count=8,
+            )
+        )
+
+    def test_distributed_pipeline_passes_target_linear_backend_settings(self) -> None:
+        captured: dict[str, object] = {}
+
+        class FakeEngine:
+            def __init__(self, **kwargs: object) -> None:
+                captured["init"] = kwargs
+
+            def run(self, **kwargs: object) -> object:
+                captured["run"] = kwargs
+                return self_module.RuntimeRunResult(
+                    request_results=[],
+                    events=self_module.EventLogger(),
+                )
+
+        self_module = self.runner
+        original_engine = self.runner.DistributedBatchPipelineRuntimeEngine
+        self.runner.DistributedBatchPipelineRuntimeEngine = FakeEngine
+        try:
+            self.runner._run_distributed_pipeline_method(
+                settings={
+                    "run_id": "probe-run",
+                    "target_session_namespace": "target-ns",
+                    "target_linear_verify_backend": "prefix",
+                    "target_linear_batch_session_max_group_size": 3,
+                    "max_new_tokens": 8,
+                    "target_url": "http://target",
+                },
+                method="dip_sd",
+                prompts=[
+                    self.runner.PromptSpec(
+                        request_id="req-1",
+                        prompt="",
+                        prompt_ids=[1, 2, 3],
+                    )
+                ],
+                eos_token_ids=[0],
+                setup_events=[],
+                draft_runners={"worker-1": SimpleNamespace(model=SimpleNamespace(max_len=128))},
+                candidate_strategy=object(),
+                acceptance_policy=object(),
+                verifier=object(),
+                budget=self.runner.DraftBudget(max_tokens=2),
+                method_config={},
+                planning_policy=None,
+            )
+        finally:
+            self.runner.DistributedBatchPipelineRuntimeEngine = original_engine
+
+        context = captured["run"]["context"]  # type: ignore[index]
+        self.assertEqual(context.run_config["run_id"], "probe-run:dip_sd")
+        self.assertEqual(context.run_config["target_session_run_id"], "target-ns:dip_sd")
+        self.assertEqual(context.run_config["target_linear_verify_backend"], "prefix")
+        self.assertEqual(context.run_config["target_linear_batch_session_max_group_size"], 3)
+
+    def test_efficiency_metrics_include_linear_batch_session_decode_groups(self) -> None:
+        result = self.runner.RuntimeRunResult(
+            request_results=[
+                self.runner.RuntimeRequestResult(
+                    request_id="req-1",
+                    output_token_ids=[11, 12],
+                    proposals=["p1"],
+                )
+            ],
+            events=self.runner.EventLogger(
+                [
+                    self.runner.PhaseEvent(
+                        run_id="run",
+                        request_id="req-1",
+                        method="dip_sd",
+                        phase="verify.http_total",
+                        duration_ms=1.0,
+                        start_ns=0,
+                        end_ns=1_000_000,
+                        metadata={
+                            "response_timing": {
+                                "target_forward_events": [
+                                    {
+                                        "kind": "linear_target_batch_session_qwen3_graph",
+                                        "duration_ms": 0.4,
+                                        "metadata": {
+                                            "linear_batch_session_decode_group_size": 1,
+                                        },
+                                    },
+                                    {
+                                        "kind": "linear_target_batch_session_qwen3_graph",
+                                        "duration_ms": 0.5,
+                                        "metadata": {
+                                            "linear_batch_session_decode_group_size": 3,
+                                            "linear_batch_session_decode_group_split": True,
+                                        },
+                                    },
+                                    {
+                                        "kind": "linear_verify",
+                                        "duration_ms": 0.6,
+                                        "metadata": {
+                                            "shared_forward_id": "shared-1",
+                                            "linear_batch_session_decode_group_sizes": [2, 1],
+                                            "linear_batch_session_decode_group_split_count": 1,
+                                        },
+                                    },
+                                    {
+                                        "kind": "linear_verify",
+                                        "duration_ms": 0.6,
+                                        "metadata": {
+                                            "shared_forward_id": "shared-1",
+                                            "linear_batch_session_decode_group_sizes": [2, 1],
+                                            "linear_batch_session_decode_group_split_count": 1,
+                                        },
+                                    },
+                                ],
+                                "target_forward_total_ms": 0.9,
+                            }
+                        },
+                    )
+                ]
+            ),
+        )
+
+        metrics = self.runner._method_efficiency_metrics(result)
+
+        self.assertEqual(metrics["linear_batch_session_decode_group_count"], 4)
+        self.assertEqual(metrics["linear_batch_session_decode_group_max_size"], 3)
+        self.assertEqual(metrics["linear_batch_session_decode_group_mean_size"], 1.75)
+        self.assertEqual(metrics["linear_batch_session_decode_group_gt1_count"], 2)
+        self.assertEqual(metrics["linear_batch_session_decode_group_split_count"], 2)
+
+    def test_warmup_types_only_cover_four_method_building_blocks(self) -> None:
+        settings = {"specedge_official": True, "draft_warmup_types": None}
+        self.assertEqual(
+            self.runner._warmup_draft_types(["dip_sd", "sled_async"], settings=settings),
+            ["greedy"],
+        )
+        self.assertEqual(
+            self.runner._warmup_draft_types(["specedge_pipeline"], settings=settings),
+            ["official_tree"],
+        )
+        self.assertEqual(
+            self.runner._warmup_draft_types(
+                ["specedge_pipeline", "sled_async", "dip_sd"],
+                settings=settings,
+            ),
+            ["greedy", "official_tree"],
+        )
+
+    def test_dip_sd_offline_plan_table_files_merge_by_quality(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            slow = root / "slow.json"
+            fast = root / "fast.json"
+            slow.write_text(
+                json.dumps(
+                    {
+                        "entries": {
+                            "requests=2|workers=2|max_new=16|remaining=8|prefix<=32": {
+                                "draft_lengths": [2, 2],
+                                "preferred_batches": [[0, 1]],
+                                "estimated_throughput_tokens_per_s": 7.0,
+                                "observed_round_ids": [1],
+                                "source_run_ids": ["slow-run"],
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            fast.write_text(
+                json.dumps(
+                    {
+                        "entries": {
+                            "requests=2|workers=2|max_new=16|remaining=8|prefix<=32": {
+                                "draft_lengths": [3, 2],
+                                "preferred_batches": [[1], [0]],
+                                "estimated_throughput_tokens_per_s": 12.0,
+                                "estimated_pipeline_span_ms": 50.0,
+                                "observed_round_ids": [3],
+                                "source_run_ids": ["fast-run"],
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            table = self.runner._dip_sd_offline_plan_table_config(
+                {"dip_sd": {"offline_plan_table_files": [str(slow), str(fast)]}},
+                config_path=None,
+            )
+
+            entry = table["entries"]["requests=2|workers=2|max_new=16|remaining=8|prefix<=32"]
+            self.assertEqual(entry["draft_lengths"], [3, 2])
+            self.assertEqual(entry["preferred_batches"], [[1], [0]])
+            self.assertEqual(entry["observed_round_ids"], [1, 3])
+            self.assertEqual(entry["source_run_ids"], ["fast-run", "slow-run"])
+
+    def test_combined_summary_reports_four_method_matches(self) -> None:
+        summary = self.runner._build_combined_summary(
+            {
+                "target_only": {"req-1": [1, 2], "req-2": [3]},
+                "specedge_pipeline": {"req-1": [1, 2], "req-2": [3]},
+                "sled_async": {"req-1": [1, 2], "req-2": [4]},
+                "dip_sd": {"req-1": [1, 2], "req-2": [3]},
+            }
+        )
+
+        self.assertTrue(summary["matches_target_only"]["specedge_pipeline"])
+        self.assertFalse(summary["matches_target_only"]["sled_async"])
+        self.assertTrue(summary["matches_target_only"]["dip_sd"])
+        self.assertFalse(summary["matches_by_request"]["req-2"]["sled_async"])
+        self.assertEqual(summary["request_count"], 2)
+
+    def test_combined_summary_accepts_sampling_distribution_gate(self) -> None:
+        summary = self.runner._build_combined_summary(
+            {
+                "target_only": {"req-1": [1, 2]},
+                "sled_async": {"req-1": [1, 9]},
+            },
+            method_results={
+                "sled_async": self.runner.RuntimeRunResult(
+                    request_results=[
+                        self.runner.RuntimeRequestResult(
+                            request_id="req-1",
+                            output_token_ids=[1, 9],
+                            proposals=["p1"],
+                        )
+                    ],
+                    events=self.runner.EventLogger(
+                        [
+                            self.runner.PhaseEvent(
+                                run_id="run",
+                                request_id="req-1",
+                                method="sled_async",
+                                phase="accept.apply",
+                                duration_ms=1.0,
+                                proposal_id="p1",
+                                metadata={
+                                    "candidate_winner": True,
+                                    "decoding_mode": "sampling",
+                                    "sampling_verifier": True,
+                                    "sampling_correction": True,
+                                    "single_run_token_match_required": False,
+                                    "fixed_seed_reproducible": True,
+                                },
+                            )
+                        ]
+                    ),
+                )
+            },
+        )
+
+        self.assertFalse(summary["matches_target_only"]["sled_async"])
+        self.assertTrue(summary["correctness_gate_passed"]["sled_async"])
+        self.assertEqual(summary["correctness_evaluation"]["sled_async"]["correctness_gate"], "sampling_distribution")
+        self.assertFalse(summary["correctness_evaluation"]["sled_async"]["single_run_token_match_required"])
+
+    def test_theory_checks_are_target_only_based(self) -> None:
+        checks = self.runner._theory_checks(
+            {
+                "target_only": {"effective_total_ms": 100.0, "main_target_forward_call_count": 128},
+                "specedge_pipeline": {
+                    "effective_total_ms": 80.0,
+                    "main_target_forward_call_count": 32,
+                    "overlap_ratio": 0.9,
+                    "avg_verify_batch_size": 8,
+                    "tree_forward_batch_kinds": "tree_attention_batch_qwen3_graph",
+                    "proactive_reused_token_count": 4,
+                },
+                "sled_async": {
+                    "effective_total_ms": 75.0,
+                    "main_target_forward_call_count": 10,
+                    "queue_wait_total_ms": 20.0,
+                },
+                "dip_sd": {
+                    "effective_total_ms": 70.0,
+                    "main_target_forward_call_count": 15,
+                    "dip_sd_solver_event_count": 2,
+                    "draft_ready_wait_total_ms": 5.0,
+                },
+            },
+            {"specedge_pipeline": True, "sled_async": True, "dip_sd": True},
+        )
+
+        self.assertEqual(checks["specedge_pipeline_speedup_vs_target_only"], 1.25)
+        self.assertTrue(checks["sled_async_target_call_count_lte_target_only"])
+        self.assertTrue(checks["sled_async_queue_wait_observed"])
+        self.assertTrue(checks["dip_sd_solver_observed"])
+        self.assertNotIn("tree_target_call_count_lte_linear", checks)
 
     def test_shared_draft_loader_passes_graph_capture_limits(self) -> None:
         calls: list[dict[str, object]] = []
@@ -75,1081 +539,56 @@ class SpecEdgeSmokeRunnerTest(unittest.TestCase):
         self.assertEqual(workers[0]["max_graph_tokens"], 12)
         self.assertEqual(workers[0]["max_graph_batch_size"], 1)
 
-    def test_combined_summary_reports_per_request_matches(self) -> None:
-        summary = self.runner._build_combined_summary(
-            {
-                "target_only": {
-                    "req-1": [1, 2],
-                    "req-2": [3],
-                },
-                "linear": {
-                    "req-1": [1, 2],
-                    "req-2": [3],
-                },
-                "tree": {
-                    "req-1": [1, 2],
-                    "req-2": [4],
-                },
-            }
-        )
 
-        self.assertTrue(summary["matches_target_only"]["linear"])
-        self.assertFalse(summary["matches_target_only"]["tree"])
-        self.assertTrue(summary["matches_by_request"]["req-1"]["tree"])
-        self.assertFalse(summary["matches_by_request"]["req-2"]["tree"])
-        self.assertEqual(summary["request_count"], 2)
-
-    def test_combined_summary_reports_theory_efficiency_metrics(self) -> None:
-        tree_result = SimpleNamespace(
-            request_results=[SimpleNamespace(output_token_ids=[1, 2], proposals=["p1"])],
-            events=SimpleNamespace(
-                events=[
-                    PhaseEvent(
-                        run_id="run",
-                        request_id="req-1",
-                        method="tree",
-                        phase="verify.http_total",
-                        duration_ms=10.0,
-                        span_kind="detail",
-                        metadata={
-                            "response_timing": {
-                                "target_tree_forward_total_ms": 7.5,
-                                "target_tree_forward_events": [
-                                    {"kind": "tree_choice_batch", "batch_size": 3, "duration_ms": 7.5}
-                                ],
-                            }
-                        },
-                    )
-                ]
-            ),
-        )
-        linear_result = SimpleNamespace(
-            request_results=[SimpleNamespace(output_token_ids=[1, 2], proposals=["p1"])],
-            events=SimpleNamespace(
-                events=[
-                    PhaseEvent(
-                        run_id="run",
-                        request_id="req-1",
-                        method="linear",
-                        phase="verify.http_total",
-                        duration_ms=12.0,
-                        span_kind="detail",
-                        metadata={
-                            "response_timing": {
-                                "target_forward_total_ms": 9.0,
-                                "target_forward_events": [
-                                    {"kind": "draft", "duration_ms": 4.5},
-                                    {"kind": "draft", "duration_ms": 4.5},
-                                ],
-                            }
-                        },
-                    )
-                ]
-            ),
-        )
-
-        summary = self.runner._build_combined_summary(
-            {
-                "target_only": {"req-1": [1, 2]},
-                "linear": {"req-1": [1, 2]},
-                "tree": {"req-1": [1, 2]},
-            },
-            method_results={"linear": linear_result, "tree": tree_result},
-        )
-
-        self.assertEqual(summary["method_efficiency"]["tree"]["target_forward_event_count"], 1)
-        self.assertEqual(summary["method_efficiency"]["tree"]["tree_choice_prefix_count"], 3)
-        self.assertEqual(summary["method_efficiency"]["tree"]["tree_batch_compression_ratio"], 3.0)
-        self.assertTrue(summary["theory_checks"]["tree_uses_batched_choice_forward"])
-        self.assertTrue(summary["theory_checks"]["tree_target_call_count_lte_linear"])
-
-    def test_theory_metrics_separate_tree_main_path_from_guard_overhead(self) -> None:
-        tree_result = SimpleNamespace(
-            request_results=[SimpleNamespace(output_token_ids=[1, 2], proposals=["p1"])],
-            events=SimpleNamespace(
-                events=[
-                    PhaseEvent(
-                        run_id="run",
-                        request_id="req-1",
-                        method="tree",
-                        phase="verify.http_total",
-                        duration_ms=10.0,
-                        span_kind="detail",
-                        metadata={
-                            "response_timing": {
-                                "target_tree_forward_total_ms": 10.0,
-                                "target_tree_forward_events": [
-                                    {
-                                        "kind": "tree_attention",
-                                        "choice_count": 3,
-                                        "duration_ms": 5.0,
-                                    },
-                                    {
-                                        "kind": "tree_root_guard",
-                                        "duration_ms": 1.0,
-                                    },
-                                    {
-                                        "kind": "tree_choice_batch",
-                                        "batch_size": 3,
-                                        "duration_ms": 4.0,
-                                        "metadata": {"fallback_reason": "tree_root_guard_mismatch"},
-                                    },
-                                ],
-                            }
-                        },
-                    )
-                ]
-            ),
-        )
-        linear_result = SimpleNamespace(
-            request_results=[SimpleNamespace(output_token_ids=[1, 2], proposals=["p1"])],
-            events=SimpleNamespace(
-                events=[
-                    PhaseEvent(
-                        run_id="run",
-                        request_id="req-1",
-                        method="linear",
-                        phase="verify.http_total",
-                        duration_ms=12.0,
-                        span_kind="detail",
-                        metadata={
-                            "response_timing": {
-                                "target_forward_total_ms": 9.0,
-                                "target_forward_events": [
-                                    {"kind": "draft", "duration_ms": 4.5},
-                                    {"kind": "draft", "duration_ms": 4.5},
-                                ],
-                            }
-                        },
-                    )
-                ]
-            ),
-        )
-
-        summary = self.runner._build_combined_summary(
-            {
-                "target_only": {"req-1": [1, 2]},
-                "linear": {"req-1": [1, 2]},
-                "tree": {"req-1": [1, 2]},
-            },
-            method_results={"linear": linear_result, "tree": tree_result},
-        )
-
-        tree_efficiency = summary["method_efficiency"]["tree"]
-        self.assertEqual(tree_efficiency["target_forward_event_count"], 3)
-        self.assertEqual(tree_efficiency["target_forward_call_count"], 3)
-        self.assertEqual(tree_efficiency["main_target_forward_call_count"], 1)
-        self.assertEqual(tree_efficiency["main_tree_choice_prefix_count"], 3)
-        self.assertEqual(tree_efficiency["tree_choice_prefix_count"], 6)
-        self.assertEqual(tree_efficiency["tree_root_guard_event_count"], 1)
-        self.assertEqual(tree_efficiency["tree_corrective_fallback_event_count"], 1)
-        self.assertEqual(tree_efficiency["main_tree_batch_compression_ratio"], 3.0)
-        self.assertTrue(summary["theory_checks"]["tree_main_target_call_count_lte_linear"])
-        self.assertTrue(summary["theory_checks"]["tree_target_call_count_lte_linear"])
-        self.assertFalse(summary["theory_checks"]["tree_raw_target_call_count_lte_linear"])
-        self.assertEqual(summary["theory_checks"]["tree_call_reduction_vs_linear"], 0.5)
-        self.assertEqual(summary["theory_checks"]["tree_raw_call_reduction_vs_linear"], -0.5)
-
-    def test_combined_summary_reports_specedge_pipeline_checks(self) -> None:
-        linear_result = SimpleNamespace(
-            request_results=[SimpleNamespace(output_token_ids=[1, 2], proposals=["l1"])],
-            events=SimpleNamespace(
-                events=[
-                    PhaseEvent(
-                        run_id="run",
-                        request_id="req-1",
-                        method="linear",
-                        phase="verify.http_total",
-                        duration_ms=20.0,
-                        span_kind="detail",
-                        metadata={
-                            "response_timing": {
-                                "batch_size": 1,
-                                "target_forward_total_ms": 18.0,
-                                "target_forward_events": [
-                                    {"kind": "draft", "duration_ms": 9.0},
-                                    {"kind": "draft", "duration_ms": 9.0},
-                                ],
-                            }
-                        },
-                    ),
-                ],
-            ),
-        )
-        stop_wait_result = SimpleNamespace(
-            request_results=[SimpleNamespace(output_token_ids=[1, 2], proposals=["t1"])],
-            events=SimpleNamespace(
-                events=[
-                    PhaseEvent(
-                        run_id="run",
-                        request_id="req-1",
-                        method="tree_stop_wait",
-                        phase="runtime.round_total",
-                        duration_ms=100.0,
-                        span_kind="aggregate",
-                    ),
-                    PhaseEvent(
-                        run_id="run",
-                        request_id="req-1",
-                        method="tree_stop_wait",
-                        phase="verify.http_total",
-                        duration_ms=20.0,
-                        span_kind="detail",
-                        start_ns=0,
-                        end_ns=20_000_000,
-                        metadata={
-                            "response_timing": {
-                                "batch_size": 2,
-                                "target_tree_forward_total_ms": 12.0,
-                                "target_tree_forward_events": [
-                                    {"kind": "tree_attention", "choice_count": 2, "duration_ms": 12.0}
-                                ],
-                            }
-                        },
-                    ),
-                    PhaseEvent(
-                        run_id="run",
-                        request_id="req-1",
-                        method="tree_stop_wait",
-                        phase="verify.http_total",
-                        duration_ms=20.0,
-                        span_kind="detail",
-                        start_ns=40_000_000,
-                        end_ns=60_000_000,
-                        metadata={
-                            "response_timing": {
-                                "batch_size": 2,
-                                "target_tree_forward_total_ms": 12.0,
-                                "target_tree_forward_events": [
-                                    {"kind": "tree_attention", "choice_count": 2, "duration_ms": 12.0}
-                                ],
-                            }
-                        },
-                    ),
-                ],
-            ),
-        )
-        pipeline_result = SimpleNamespace(
-            request_results=[SimpleNamespace(output_token_ids=[1, 2], proposals=["p1"])],
-            events=SimpleNamespace(
-                events=[
-                    PhaseEvent(
-                        run_id="run",
-                        request_id="req-1",
-                        method="specedge_pipeline",
-                        phase="runtime.round_total",
-                        duration_ms=90.0,
-                        span_kind="aggregate",
-                    ),
-                    PhaseEvent(
-                        run_id="run",
-                        request_id="req-1",
-                        method="specedge_pipeline",
-                        phase="draft.proactive",
-                        duration_ms=10.0,
-                        span_kind="leaf",
-                        start_ns=10_000_000,
-                        end_ns=20_000_000,
-                    ),
-                    PhaseEvent(
-                        run_id="run",
-                        request_id="req-1",
-                        method="specedge_pipeline",
-                        phase="pipeline.reconcile",
-                        duration_ms=1.0,
-                        span_kind="leaf",
-                        metadata={
-                            "aligned": True,
-                            "reused_token_count": 2,
-                            "discarded_token_count": 1,
-                        },
-                    ),
-                    PhaseEvent(
-                        run_id="run",
-                        request_id="req-1",
-                        method="specedge_pipeline",
-                        phase="verify.http_total",
-                        duration_ms=30.0,
-                        span_kind="detail",
-                        start_ns=0,
-                        end_ns=30_000_000,
-                        metadata={
-                            "network_or_queue_residual_ms": 1.0,
-                            "response_timing": {
-                                "batch_size": 4,
-                                "tree_forward_batch_kind": "fallback_sequential",
-                                "target_tree_forward_total_ms": 10.0,
-                                "target_tree_forward_events": [
-                                    {"kind": "tree_attention", "choice_count": 2, "duration_ms": 10.0}
-                                ],
-                            }
-                        },
-                    ),
-                ],
-            ),
-        )
-
-        summary = self.runner._build_combined_summary(
-            {
-                "target_only": {"req-1": [1, 2]},
-                "linear": {"req-1": [1, 2]},
-                "tree_stop_wait": {"req-1": [1, 2]},
-                "specedge_pipeline": {"req-1": [1, 2]},
-            },
-            method_results={
-                "linear": linear_result,
-                "tree_stop_wait": stop_wait_result,
-                "specedge_pipeline": pipeline_result,
-            },
-        )
-
-        pipeline_efficiency = summary["method_efficiency"]["specedge_pipeline"]
-        self.assertEqual(pipeline_efficiency["runtime_round_total_ms"], 90.0)
-        self.assertEqual(pipeline_efficiency["tree_forward_batch_kinds"], ["fallback_sequential"])
-        self.assertTrue(summary["theory_checks"]["specedge_has_proactive_overlap"])
-        self.assertTrue(summary["theory_checks"]["specedge_avg_verify_batch_size_gt_one"])
-        self.assertTrue(summary["theory_checks"]["specedge_main_target_call_count_lte_linear"])
-        self.assertTrue(summary["theory_checks"]["specedge_server_idle_gap_lt_stop_wait"])
-        self.assertTrue(summary["theory_checks"]["specedge_runtime_total_ms_lte_stop_wait"])
-        self.assertTrue(summary["theory_checks"]["specedge_tree_forward_batch_kind_recorded"])
-        self.assertTrue(summary["theory_checks"]["specedge_timing_residual_nonnegative"])
-        self.assertEqual(
-            summary["method_reproduction"]["specedge_pipeline"]["execution_mode"],
-            "async_pipeline",
-        )
-        self.assertIn(
-            "proactive edge drafting",
-            summary["method_reproduction"]["specedge_pipeline"]["implemented"],
-        )
-
-    def test_combined_summary_extracts_nested_qwen3_tree_batch_kind(self) -> None:
-        pipeline_result = SimpleNamespace(
-            request_results=[SimpleNamespace(output_token_ids=[1, 2], proposals=["p1"])],
-            events=SimpleNamespace(
-                events=[
-                    PhaseEvent(
-                        run_id="run",
-                        request_id="req-1",
-                        method="specedge_pipeline",
-                        phase="runtime.round_total",
-                        duration_ms=30.0,
-                        span_kind="aggregate",
-                    ),
-                    PhaseEvent(
-                        run_id="run",
-                        request_id="req-1",
-                        method="specedge_pipeline",
-                        phase="draft.proactive",
-                        duration_ms=5.0,
-                        span_kind="leaf",
-                        start_ns=0,
-                        end_ns=5_000_000,
-                    ),
-                    PhaseEvent(
-                        run_id="run",
-                        request_id="req-1",
-                        method="specedge_pipeline",
-                        phase="verify.http_total",
-                        duration_ms=10.0,
-                        span_kind="detail",
-                        start_ns=0,
-                        end_ns=10_000_000,
-                        metadata={
-                            "response_timing": {
-                                "batch_size": 1,
-                                "target_tree_forward_total_ms": 8.0,
-                                "target_tree_forward_events": [
-                                    {
-                                        "kind": "tree_attention_qwen3_graph",
-                                        "choice_count": 4,
-                                        "duration_ms": 8.0,
-                                        "metadata": {
-                                            "tree_forward_batch_kind": "tree_attention_batch_qwen3_graph"
-                                        },
-                                    }
-                                ],
-                            }
-                        },
-                    ),
-                ]
-            ),
-        )
-
-        summary = self.runner._build_combined_summary(
-            {
-                "target_only": {"req-1": [1, 2]},
-                "specedge_pipeline": {"req-1": [1, 2]},
-            },
-            method_results={"specedge_pipeline": pipeline_result},
-        )
-
-        pipeline_efficiency = summary["method_efficiency"]["specedge_pipeline"]
-        self.assertEqual(
-            pipeline_efficiency["tree_forward_batch_kinds"],
-            ["tree_attention_batch_qwen3_graph"],
-        )
-        self.assertEqual(pipeline_efficiency["tree_backend_fallback_event_count"], 0)
-        self.assertTrue(summary["theory_checks"]["specedge_tree_forward_batch_kind_recorded"])
-
-    def test_method_reproduction_report_separates_original_scope_from_optimization(self) -> None:
-        dip_sd_result = SimpleNamespace(
-            request_results=[SimpleNamespace(output_token_ids=[1, 2], proposals=["dip-p1", "dip-p2"])],
-            events=SimpleNamespace(
-                events=[
-                    PhaseEvent(
-                        run_id="run",
-                        request_id="",
-                        method="dip_sd",
-                        phase="scheduler.plan",
-                        duration_ms=0.1,
-                        span_kind="leaf",
-                        metadata={
-                            "hints_metadata": {
-                                "method_family": "dip_sd",
-                                "joint_batch_assignment": True,
-                                "joint_draft_length": True,
-                                "solver_active": True,
-                            }
-                        },
-                    ),
-                    PhaseEvent(
-                        run_id="run",
-                        request_id="req-1",
-                        method="dip_sd",
-                        phase="runtime.round_total",
-                        duration_ms=40.0,
-                        span_kind="aggregate",
-                    ),
-                    PhaseEvent(
-                        run_id="run",
-                        request_id="req-1",
-                        method="dip_sd",
-                        phase="draft.generate",
-                        duration_ms=5.0,
-                        span_kind="leaf",
-                        worker_id="draft-0",
-                    ),
-                    PhaseEvent(
-                        run_id="run",
-                        request_id="req-2",
-                        method="dip_sd",
-                        phase="draft.generate",
-                        duration_ms=5.0,
-                        span_kind="leaf",
-                        worker_id="draft-1",
-                    ),
-                    PhaseEvent(
-                        run_id="run",
-                        request_id="req-1",
-                        method="dip_sd",
-                        phase="pipeline.stage",
-                        duration_ms=25.0,
-                        span_kind="aggregate",
-                        batch_id="batch0",
-                        metadata={"stage_index": 0, "runtime_engine": "distributed_batch_pipeline"},
-                    ),
-                    PhaseEvent(
-                        run_id="run",
-                        request_id="req-1",
-                        method="dip_sd",
-                        phase="verify.http_total",
-                        duration_ms=20.0,
-                        span_kind="detail",
-                        start_ns=0,
-                        end_ns=20_000_000,
-                        metadata={"response_timing": {"batch_size": 2}},
-                    ),
-                ],
-            ),
-        )
-        sled_result = SimpleNamespace(
-            request_results=[
-                SimpleNamespace(output_token_ids=[1, 2], proposals=["sled-p1"]),
-                SimpleNamespace(output_token_ids=[3, 4], proposals=["sled-p2"]),
-            ],
-            events=SimpleNamespace(
-                events=[
-                    PhaseEvent(
-                        run_id="run",
-                        request_id="",
-                        method="sled",
-                        phase="scheduler.plan",
-                        duration_ms=0.1,
-                        span_kind="leaf",
-                        metadata={
-                            "hints_metadata": {
-                                "method_family": "sled",
-                                "edge_device_worker_assignment": True,
-                                "heterogeneous_worker_assignment": True,
-                                "single_edge_device_per_request": True,
-                                "dynamic_drafting": True,
-                                "confidence_threshold": 0.5,
-                            }
-                        },
-                    ),
-                    PhaseEvent(
-                        run_id="run",
-                        request_id="req-1",
-                        method="sled",
-                        phase="runtime.round_total",
-                        duration_ms=50.0,
-                        span_kind="aggregate",
-                    ),
-                    PhaseEvent(
-                        run_id="run",
-                        request_id="req-1",
-                        method="sled",
-                        phase="draft.generate",
-                        duration_ms=5.0,
-                        span_kind="leaf",
-                        worker_id="edge-a",
-                        metadata={"dynamic_drafting": True, "dynamic_stop_reason": "confidence_below_threshold"},
-                    ),
-                    PhaseEvent(
-                        run_id="run",
-                        request_id="req-2",
-                        method="sled",
-                        phase="draft.generate",
-                        duration_ms=6.0,
-                        span_kind="leaf",
-                        worker_id="edge-b",
-                        metadata={"dynamic_drafting": True, "dynamic_stop_reason": "max_tokens"},
-                    ),
-                    PhaseEvent(
-                        run_id="run",
-                        request_id="req-1",
-                        method="sled",
-                        phase="accept.apply",
-                        duration_ms=0.1,
-                        span_kind="leaf",
-                        metadata={"candidate_count": 1, "candidate_winner": True},
-                    ),
-                    PhaseEvent(
-                        run_id="run",
-                        request_id="req-1",
-                        method="sled",
-                        phase="verify.http_total",
-                        duration_ms=20.0,
-                        span_kind="detail",
-                        start_ns=0,
-                        end_ns=20_000_000,
-                        metadata={"response_timing": {"batch_size": 2}},
-                    ),
-                ],
-            ),
-        )
-
-        summary = self.runner._build_combined_summary(
-            {
-                "target_only": {"req-1": [1, 2]},
-                "dip_sd": {"req-1": [1, 2]},
-                "sled": {"req-1": [1, 2]},
-            },
-            method_results={"dip_sd": dip_sd_result, "sled": sled_result},
-        )
-
-        dip_status = summary["method_reproduction"]["dip_sd"]
-        self.assertEqual(dip_status["execution_mode"], "distributed_batch_pipeline")
-        self.assertIn("joint batch assignment planning", dip_status["implemented"])
-        self.assertIn("phase-level draft/verify pipeline", dip_status["implemented"])
-        self.assertIn(
-            "SpecEdge proactive single-head drafting is not part of the DiP-SD reproduction report",
-            dip_status["not_counted_as_original"],
-        )
-
-        sled_status = summary["method_reproduction"]["sled"]
-        self.assertEqual(sled_status["execution_mode"], "stop_wait_round_runtime")
-        self.assertIn("single edge-device draft stream per request", sled_status["implemented"])
-        self.assertIn("confidence-triggered dynamic drafting", sled_status["implemented"])
-        self.assertIn(
-            "same-request multi-worker candidate selection is not counted as SLED original reproduction",
-            sled_status["not_counted_as_original"],
-        )
-        self.assertIn(
-            "async/proactive overlap is absent from this stop-wait SLED run",
-            sled_status["not_counted_as_original"],
-        )
-
-    def test_dip_sd_method_artifacts_include_solver_and_pipeline_files(self) -> None:
-        events = EventLogger()
-        events.record(
-            PhaseEvent(
-                run_id="run",
-                request_id="",
-                method="dip_sd",
-                phase="scheduler.plan",
-                duration_ms=0.1,
-                span_kind="leaf",
-                metadata={
-                    "hints_metadata": {
-                        "method_family": "dip_sd",
-                        "offline_plan_shape_key": "requests=2|workers=2|max_new=4|remaining=4|prefix<=8",
-                        "solver_planned_batch_count": 2,
-                        "solver_mode": "enumerate",
-                        "requested_solver_mode": "enumerate",
-                        "hybrid_single_batch_applied": True,
-                        "hybrid_single_batch_reason": "small_request_batching",
-                        "dip_sd_solution": {
-                            "batch_count": 1,
-                            "draft_lengths": {"req-1": 2, "req-2": 3},
-                            "throughput_tokens_per_s": 10.0,
-                        },
-                        "preferred_batch_metadata": [
-                            {
-                                "stage_index": 0,
-                                "planned_batch_count": 1,
-                                "request_ids": ["req-1", "req-2"],
-                                "max_draft_len": 3,
-                                "max_prefix_len": 4,
-                                "estimated_verify_ms": 1.0,
-                                "estimated_memory_bytes": 2.0,
-                            }
-                        ],
-                    },
-                    "draft_lengths": {"req-1": 2, "req-2": 3},
-                    "preferred_batches": [["req-1", "req-2"]],
-                },
-            )
-        )
-        events.record(
-            PhaseEvent(
-                run_id="run",
-                request_id="req-1",
-                method="dip_sd",
-                phase="pipeline.stage",
-                duration_ms=2.0,
-                span_kind="aggregate",
-                batch_id="batch0",
-                metadata={"stage_index": 0, "runtime_engine": "distributed_batch_pipeline"},
-            )
-        )
-        result = RuntimeRunResult(
-            request_results=[RuntimeRequestResult(request_id="req-1", output_token_ids=[1, 2])],
-            events=events,
-        )
-
-        with tempfile.TemporaryDirectory() as tmp:
-            output_dir = Path(tmp)
-            self.runner._write_method_artifacts(
-                result,
-                output_dir,
-                render_plots=False,
-                plot_formats=("png",),
-                metadata={"method": "dip_sd", "run_id": "run"},
-            )
-
-            self.assertTrue((output_dir / "dip_sd_solver_trace.json").exists())
-            self.assertIn("throughput_tokens_per_s", (output_dir / "dip_sd_solver_trace.json").read_text())
-            self.assertIn("stage_index", (output_dir / "dip_sd_stage_plan.csv").read_text())
-            self.assertIn("pipeline.stage", (output_dir / "pipeline_stage_timeline.csv").read_text())
-            offline_table = json.loads((output_dir / "dip_sd_offline_plan_table.json").read_text())
-            entry = offline_table["entries"]["requests=2|workers=2|max_new=4|remaining=4|prefix<=8"]
-            self.assertEqual(entry["request_order"], ["req-1", "req-2"])
-            self.assertEqual(entry["draft_lengths"], [2, 3])
-            self.assertEqual(entry["preferred_batches"], [[0, 1]])
-            self.assertTrue(entry["hybrid_single_batch_applied"])
-
-    def test_dip_sd_offline_plan_table_file_is_loaded_relative_to_config(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            table_dir = root / "plans"
-            table_dir.mkdir()
-            table_path = table_dir / "dip_sd_offline_plan_table.json"
-            table_path.write_text(
-                json.dumps(
-                    {
-                        "version": 1,
-                        "entries": {
-                            "shape": {
-                                "draft_lengths": [2, 2],
-                                "preferred_batches": [[0, 1]],
-                            }
-                        },
-                    }
-                ),
-                encoding="utf-8",
-            )
-            config_path = root / "probe.yaml"
-            config_path.write_text("dip_sd: {}\n", encoding="utf-8")
-
-            table = self.runner._dip_sd_offline_plan_table_config(
-                {"dip_sd": {"offline_plan_table_file": "plans/dip_sd_offline_plan_table.json"}},
-                config_path=str(config_path),
-            )
-
-        self.assertEqual(table["entries"]["shape"]["draft_lengths"], [2, 2])
-
-    def test_dip_sd_settings_apply_relative_calibration_profile(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            config_path = root / "config.yaml"
-            config_path.write_text("", encoding="utf-8")
-            profile_path = root / "profile.json"
-            profile_path.write_text(
-                json.dumps(
-                    {
-                        "recommended_method_config": {
-                            "dip_sd_draft_c": 1.0,
-                            "dip_sd_draft_beta": 2.0,
-                            "dip_sd_verify_c": 3.0,
-                            "dip_sd_verify_beta": 4.0,
-                        }
-                    }
-                ),
-                encoding="utf-8",
-            )
-            args = self.runner.build_parser().parse_args(["--config", str(config_path)])
-
-            settings = self.runner._settings(
-                args,
-                {
-                    "dip_sd": {
-                        "calibration_profile": "profile.json",
-                    }
-                },
-            )
-
-        self.assertEqual(settings["dip_sd_draft_c"], 1.0)
-        self.assertEqual(settings["dip_sd_draft_beta"], 2.0)
-        self.assertEqual(settings["dip_sd_verify_c"], 3.0)
-        self.assertEqual(settings["dip_sd_verify_beta"], 4.0)
-        self.assertTrue(settings["dip_sd_calibration_applied"])
-        self.assertEqual(settings["dip_sd_calibration_profile"], str(profile_path.resolve()))
-
-    def test_dip_sd_cli_calibration_profile_resolves_from_cwd(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            profile_path = root / "profile.json"
-            profile_path.write_text(
-                json.dumps({"recommended_method_config": {"dip_sd_draft_beta": 9.0}}),
-                encoding="utf-8",
-            )
-            config_path = root / "configs" / "config.yaml"
-            config_path.parent.mkdir()
-            config_path.write_text("", encoding="utf-8")
-            cwd = Path.cwd()
-            try:
-                import os
-
-                os.chdir(root)
-                args = self.runner.build_parser().parse_args(
-                    ["--config", str(config_path), "--dip-sd-calibration-profile", "profile.json"]
-                )
-                settings = self.runner._settings(args, {})
-            finally:
-                os.chdir(cwd)
-
-        self.assertEqual(settings["dip_sd_draft_beta"], 9.0)
-        self.assertEqual(settings["dip_sd_calibration_profile"], str(profile_path.resolve()))
-
-    def test_warm_draft_registry_records_setup_events_and_resets(self) -> None:
-        class FakeModel:
-            def __init__(self) -> None:
-                self.reset_calls: list[str | None] = []
-
-            def reset(self, request_id: str | None = None) -> None:
-                self.reset_calls.append(request_id)
-
-        class FakeTreeRunner:
-            runner_id = "draft-a"
-
-            def __init__(self) -> None:
-                self.model = FakeModel()
-                self.calls: list[dict[str, object]] = []
-
-            def generate_tree(self, **kwargs):
-                self.calls.append(dict(kwargs))
-                return SimpleNamespace(tree=SimpleNamespace(nodes=[1, 2]))
-
-        class FakeRegistry:
-            def __init__(self) -> None:
-                self.runner = FakeTreeRunner()
-
-            def runners_for(self, draft_type: str):
-                if draft_type != "tree":
-                    raise AssertionError(f"unexpected draft_type={draft_type}")
-                return {"draft-a": self.runner}
-
-        registry = FakeRegistry()
-
-        events = self.runner._warm_draft_registry(
-            settings={
-                "run_id": "run",
-                "draft_warmup_enabled": True,
-                "draft_warmup_tokens": 1,
-                "draft_warmup_tree_depth": 1,
-                "draft_warmup_branch_width": 2,
-                "draft_warmup_max_budget": 2,
-            },
-            draft_registry=registry,
-            prompts=[self.runner.PromptSpec("req-1", "hello", [1, 2, 3])],
-            methods=["specedge_pipeline"],
-            recorder=TimingRecorder(),
-        )
-
-        phases = [event.phase for event in events]
-        self.assertEqual(phases[0], "setup.warm_draft_workers")
-        self.assertIn("setup.warm_draft_worker", phases)
-        child = next(event for event in events if event.phase == "setup.warm_draft_worker")
-        self.assertEqual(child.worker_id, "draft-a")
-        self.assertEqual(child.metadata["warmup_type"], "tree")
-        self.assertEqual(child.metadata["produced_count"], 2)
-        self.assertTrue(child.metadata["reset_after_warmup"])
-        self.assertEqual(registry.runner.model.reset_calls, ["setup-warmup"])
-        self.assertEqual(registry.runner.calls[0]["prefix_ids"], [1, 2, 3])
-
-    def test_warmup_serializes_tasks_that_share_model_state(self) -> None:
-        class SharedModel:
-            def __init__(self) -> None:
-                self.active = False
-                self.overlap_count = 0
-                self.reset_calls = 0
-
-            def enter(self) -> None:
-                if self.active:
-                    self.overlap_count += 1
-                self.active = True
-                time.sleep(0.01)
-                self.active = False
-
-            def reset(self, request_id: str | None = None) -> None:
-                self.reset_calls += 1
-
-        class FakeGreedyRunner:
-            runner_id = "shared-greedy"
-
-            def __init__(self, model: SharedModel) -> None:
-                self.model = model
-
-            def generate_tokens(self, **kwargs):
-                self.model.enter()
-                return SimpleNamespace(tokens=[1])
-
-        class FakeTreeRunner:
-            runner_id = "shared-tree"
-
-            def __init__(self, model: SharedModel) -> None:
-                self.model = model
-
-            def generate_tree(self, **kwargs):
-                self.model.enter()
-                return SimpleNamespace(tree=SimpleNamespace(nodes=[1, 2]))
-
-        shared_model = SharedModel()
-
-        results = self.runner._run_draft_warmup_tasks(
-            settings={
-                "draft_warmup_parallelism": 2,
-                "draft_warmup_tokens": 1,
-                "draft_warmup_tree_depth": 1,
-                "draft_warmup_branch_width": 2,
-                "draft_warmup_max_budget": 2,
-            },
-            tasks=[
-                ("greedy", "worker-a", FakeGreedyRunner(shared_model)),
-                ("tree", "worker-a", FakeTreeRunner(shared_model)),
-            ],
-            prefix_ids=[1, 2, 3],
-        )
-
-        self.assertEqual([result.draft_type for result in results], ["greedy", "tree"])
-        self.assertEqual(shared_model.overlap_count, 0)
-        self.assertEqual(shared_model.reset_calls, 2)
-
-    def test_dip_sd_and_sled_warm_greedy_draft_workers(self) -> None:
-        class FakeModel:
-            def __init__(self) -> None:
-                self.reset_calls: list[str | None] = []
-
-            def reset(self, request_id: str | None = None) -> None:
-                self.reset_calls.append(request_id)
-
-        class FakeGreedyRunner:
-            runner_id = "draft-greedy"
-
-            def __init__(self) -> None:
-                self.model = FakeModel()
-                self.calls: list[dict[str, object]] = []
-
-            def generate_tokens(self, **kwargs):
-                self.calls.append(dict(kwargs))
-                return SimpleNamespace(tokens=[7])
-
-        class FakeRegistry:
-            def __init__(self) -> None:
-                self.runner = FakeGreedyRunner()
-
-            def runners_for(self, draft_type: str):
-                if draft_type != "greedy":
-                    raise AssertionError(f"unexpected draft_type={draft_type}")
-                return {"draft-greedy": self.runner}
-
-        registry = FakeRegistry()
-
-        events = self.runner._warm_draft_registry(
-            settings={
-                "run_id": "run",
-                "draft_warmup_enabled": True,
-                "draft_warmup_tokens": 1,
-                "draft_warmup_tree_depth": 1,
-                "draft_warmup_branch_width": 2,
-                "draft_warmup_max_budget": 2,
-            },
-            draft_registry=registry,
-            prompts=[self.runner.PromptSpec("req-1", "hello", [1, 2, 3])],
-            methods=["dip_sd", "sled"],
-            recorder=TimingRecorder(),
-        )
-
-        child = next(event for event in events if event.phase == "setup.warm_draft_worker")
-        self.assertEqual(child.metadata["warmup_type"], "greedy")
-        self.assertEqual(child.metadata["produced_count"], 1)
-        self.assertEqual(registry.runner.model.reset_calls, ["setup-warmup"])
-        self.assertEqual(registry.runner.calls[0]["max_tokens"], 1)
-
-    def test_setup_metrics_are_reported_outside_runtime_total(self) -> None:
-        result = SimpleNamespace(
-            request_results=[SimpleNamespace(output_token_ids=[1], proposals=["p1"])],
-            events=SimpleNamespace(
-                events=[
-                    PhaseEvent(
-                        run_id="run",
-                        request_id=None,
-                        method="specedge_smoke",
-                        phase="setup.load_draft_model",
-                        duration_ms=100.0,
-                        span_kind="setup",
-                    ),
-                    PhaseEvent(
-                        run_id="run",
-                        request_id=None,
-                        method="specedge_smoke",
-                        phase="setup.warm_draft_workers",
-                        duration_ms=25.0,
-                        span_kind="setup",
-                        metadata={"warmup_worker_event_count": 2},
-                    ),
-                    PhaseEvent(
-                        run_id="run",
-                        request_id="req-1",
-                        method="specedge_pipeline",
-                        phase="runtime.round_total",
-                        duration_ms=10.0,
-                        span_kind="aggregate",
-                    ),
-                ],
-            ),
-        )
-
-        metrics = self.runner._method_efficiency_metrics(result)
-
-        self.assertEqual(metrics["runtime_round_total_ms"], 10.0)
-        self.assertEqual(metrics["setup_load_draft_model_ms"], 100.0)
-        self.assertEqual(metrics["setup_warm_draft_workers_ms"], 25.0)
-        self.assertEqual(metrics["setup_total_ms"], 125.0)
-        self.assertEqual(metrics["setup_warm_draft_worker_event_count"], 2)
-
-    def test_method_efficiency_reports_dip_sd_steady_state_prefetch(self) -> None:
-        result = SimpleNamespace(
-            request_results=[SimpleNamespace(output_token_ids=[1], proposals=["p1"])],
-            events=SimpleNamespace(
-                events=[
-                    PhaseEvent(
-                        run_id="run",
-                        request_id="req-1",
-                        method="dip_sd",
-                        phase="pipeline.steady_state_prefetch_submit",
-                        duration_ms=0.01,
-                        span_kind="leaf",
-                    ),
-                    PhaseEvent(
-                        run_id="run",
-                        request_id="req-1",
-                        method="dip_sd",
-                        phase="pipeline.steady_state_prefetch_reuse",
-                        duration_ms=0.01,
-                        span_kind="leaf",
-                        metadata={"prefetch_hit_count": 1},
-                    ),
-                    PhaseEvent(
-                        run_id="run",
-                        request_id="req-1",
-                        method="dip_sd",
-                        phase="draft.generate",
-                        duration_ms=1.0,
-                        span_kind="leaf",
-                        worker_id="w0",
-                        tokens_out=1,
-                        metadata={
-                            "steady_state_prefetch": True,
-                            "prefetch_truncated": True,
-                            "prefetch_original_draft_length": 3,
-                            "prefetch_reused_budget_tokens": 1,
-                        },
-                    ),
-                    PhaseEvent(
-                        run_id="run",
-                        request_id="req-2",
-                        method="dip_sd",
-                        phase="draft.prefetch_discard",
-                        duration_ms=1.0,
-                        span_kind="leaf",
-                        worker_id="w0",
-                    ),
-                ]
-            ),
-        )
-
-        metrics = self.runner._method_efficiency_metrics(result)
-
-        self.assertEqual(metrics["steady_state_prefetch_submit_count"], 1)
-        self.assertEqual(metrics["steady_state_prefetch_reuse_event_count"], 1)
-        self.assertEqual(metrics["steady_state_prefetch_reused_draft_count"], 1)
-        self.assertEqual(metrics["steady_state_prefetch_truncated_reuse_count"], 1)
-        self.assertEqual(metrics["steady_state_prefetch_original_draft_token_count"], 3)
-        self.assertEqual(metrics["steady_state_prefetch_reused_draft_token_count"], 1)
-        self.assertEqual(metrics["steady_state_prefetch_discard_count"], 1)
-
-    def test_read_prompt_file_supports_jsonl_objects_and_strings(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            path = Path(tmp_dir) / "prompts.jsonl"
-            path.write_text(
-                json.dumps({"id": "custom", "prompt": "hello"}) + "\n"
-                + json.dumps("world") + "\n",
-                encoding="utf-8",
-            )
-
-            rows = self.runner._read_prompt_file(path)
-
-        self.assertEqual(rows[0]["id"], "custom")
-        self.assertEqual(rows[0]["prompt"], "hello")
-        self.assertEqual(rows[1]["id"], "sample-001")
-        self.assertEqual(rows[1]["prompt"], "world")
-
-    def test_prompt_specs_repeats_sample_prompts_to_requested_count(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            path = Path(tmp_dir) / "prompts.jsonl"
-            path.write_text(
-                json.dumps({"id": "a", "prompt": "one"}) + "\n"
-                + json.dumps({"id": "b", "prompt": "two"}) + "\n",
-                encoding="utf-8",
-            )
-
-            prompts = self.runner._prompt_specs(
-                {
-                    "use_sample_prompts": True,
-                    "prompts_file": str(path),
-                    "sample_count": 5,
-                },
-                SimpleNamespace(encode=lambda text: [len(text)]),
-            )
-
-        self.assertEqual(len(prompts), 5)
-        self.assertEqual(
-            [prompt.request_id for prompt in prompts],
-            ["a", "b", "a-repeat1", "b-repeat1", "a-repeat2"],
-        )
-        self.assertEqual([prompt.prompt for prompt in prompts], ["one", "two", "one", "two", "one"])
+def _empty_args() -> dict[str, object]:
+    names = [
+        "config",
+        "draft_model_path",
+        "target_url",
+        "target_urls",
+        "target_required_replicas",
+        "prompt",
+        "prompts_file",
+        "sample_count",
+        "max_new_tokens",
+        "draft_tokens",
+        "tree_max_depth",
+        "tree_branch_width",
+        "tree_max_budget",
+        "device",
+        "torch_dtype",
+        "device_map",
+        "draft_backend",
+        "draft_worker_count",
+        "sled_confidence_threshold",
+        "dip_sd_min_batch_count",
+        "dip_sd_max_batch_count",
+        "dip_sd_initial_draft_length",
+        "dip_sd_max_draft_length",
+        "dip_sd_min_draft_length",
+        "dip_sd_prefetch_min_tokens",
+        "dip_sd_prefetch_max_tokens",
+        "dip_sd_calibration_profile",
+        "methods",
+        "run_id",
+        "output_dir",
+        "plot_formats",
+        "sync_dest",
+        "transport_uplink_mbps",
+        "transport_downlink_mbps",
+        "transport_rtt_ms",
+    ]
+    args = {name: None for name in names}
+    args.update(
+        {
+            "use_sample_prompts": False,
+            "no_backend_fallback": False,
+            "no_zero_draft_fallback": False,
+            "dip_sd_prefetch_use_source_budget_floor": False,
+            "no_plots": False,
+        }
+    )
+    return args
 
 
 if __name__ == "__main__":

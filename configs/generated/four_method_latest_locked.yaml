@@ -13,6 +13,10 @@ target:
   require_graph: true
   required_backend: qwen3_graph
   required_replicas: 1
+  tree_verify_mode: batch
+  linear_verify_backend: session_block
+  target_only_baseline: greedy_next_token_loop
+  reset_cache_between_methods: false
 draft:
   device: cuda:0
   torch_dtype: fp16
@@ -109,23 +113,40 @@ data:
     heldout_sample_prompts: data/sample_prompts_heldout.jsonl
     heldout_request_count: 8
 generation:
-  max_new_tokens: 8
+  max_new_tokens: 16
 tree:
   max_depth: 4
-  branch_width: 8
-  max_budget: 20
+  branch_width: 4
+  max_budget: 12
   max_verify_batch_items: 8
 pipeline:
   min_depth: 1
   max_depth: 8
-  proactive_depth: 8
+  proactive_depth: 3
 specedge:
   official: true
+  proactive:
+    enabled: true
+  low_parallelism_linear_fallback:
+    enabled: false
+    max_request_count: 0
+    max_worker_count: 1
+  force_root_guard: false
+  guard_tree_root_mismatch: false
+  root_guard_substitute_only: false
+  force_tree_choice_guard: false
+  proactive_force_root_guard: false
+  proactive_force_tree_choice_guard: false
+  repair_tree_path_choices: false
+  repair_tree_branch_choices: false
+  repair_tree_mismatch_choices: true
+  repair_tree_path_include_root: false
 dip_sd:
+  linear_verify_backend: session_block
   solver: offline_table
   no_online_solver: true
   no_online_solver_fallback: offline_heuristic
-  offline_plan_table_file: /home/chajiahao/data/specDec/experiments/four_method_best_time_distribution/latest/runs/rc8_dw8_dlocked_mt8_observe/dip_sd/dip_sd_offline_plan_table.json
+  offline_plan_table_prefer: true
   min_batch_count: 2
   max_batch_count: 0
   initial_draft_length: 4
@@ -146,20 +167,54 @@ dip_sd:
   min_draft_length: 2
   adaptive_length_target_acceptance: 0.78
   adaptive_length_min_factor: 0.35
+  acceptance_feedback_enabled: true
   ready_aware_rebatch_enabled: true
   ready_aware_rebatch_min_spread_ms: 5.0
+  prefetch_adaptive_length_enabled: true
   prefetch_use_source_budget_floor: false
+  prefetch_allow_short_reuse: true
+  prefetch_min_planned_batch_count: 2
+  prefetch_min_worker_count: 2
+  low_parallelism_linear_fallback:
+    enabled: false
+    max_request_count: 0
+    max_worker_count: 1
   calibration_enabled: false
 sled:
   strict: true
+  low_parallelism_linear_fallback:
+    enabled: false
+    max_request_count: 0
+    max_worker_count: 1
+  allow_bonus: true
   batch_size: 8
-  max_speculation_tokens: 4
-  confidence_threshold: 0.6
+  max_speculation_tokens: 8
+  confidence_threshold: 0.35
+  adaptive_max_speculation:
+    enabled: true
+    tokens: 8
+    min_request_count: 2
+    min_worker_count: 2
+  adaptive_confidence_threshold:
+    enabled: true
+    threshold: 0.35
+    max_request_count: 4
+    min_worker_count: 2
+    include_single_request: false
   async:
     proactive_tokens: 8
+    skip_after_confidence_stop: false
   static_queue:
     enabled: true
-    pad_to_max_length: true
+    max_wait_ms: 15.0
+    pad_to_max_length: false
+  online_queue:
+    enabled: false
+    min_request_count: 2
+    min_worker_count: 2
+    batch_size: 8
+    max_wait_ms: 15.0
+    eager_proactive: true
 transport:
   mode: observe
 plots:

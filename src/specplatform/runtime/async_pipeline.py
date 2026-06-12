@@ -6,7 +6,7 @@ from __future__ import annotations
 期间运行 proactive draft。method-specific 行为通过 proactive/reconcile 策略注入。
 """
 
-from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, TimeoutError, wait
 from dataclasses import dataclass, field, replace
 from time import perf_counter_ns
 from typing import Any
@@ -20,7 +20,12 @@ from specplatform.methods.base import (
     ReconcilePolicy,
 )
 from specplatform.metrics import EventLogger
-from specplatform.runtime.draft_execution import execute_draft_jobs, execute_proactive_jobs
+from specplatform.runtime.draft_execution import (
+    context_for_draft_job,
+    draft_parallelism_for,
+    execute_draft_jobs,
+    execute_proactive_jobs,
+)
 from specplatform.runtime.engine import (
     RuntimeRequestResult,
     RuntimeRunResult,
@@ -30,7 +35,14 @@ from specplatform.runtime.engine import (
     _validate_verification_results,
 )
 from specplatform.runtime.session import GenerationSession
-from specplatform.schedulers import Scheduler, SchedulerResources, StaticQueueBatchPlanner, VerificationArrival, summarize_queue_batches
+from specplatform.schedulers import (
+    SLEDQueueBatch,
+    Scheduler,
+    SchedulerResources,
+    StaticQueueBatchPlanner,
+    VerificationArrival,
+    summarize_queue_batches,
+)
 from specplatform.schedulers.batch_planner import attach_proposals_to_batches
 from specplatform.timing import TimingAttributor, TimingRecorder, event_from_span
 from specplatform.timing.span import TimingSpan
@@ -67,8 +79,12 @@ class AsyncPipelineRuntimeEngine:
         if self.timing_recorder is None:
             self.timing_recorder = recorder
         method = str(context.run_config.get("method", "async_pipeline_runtime"))
+        run_start_ns = recorder.clock()
         request_results = {
-            session.request_id: RuntimeRequestResult(request_id=session.request_id)
+            session.request_id: RuntimeRequestResult(
+                request_id=session.request_id,
+                start_ns=run_start_ns,
+            )
             for session in sessions
         }
         cached_proposals: dict[str, CandidateProposal] = {}
@@ -145,24 +161,180 @@ class AsyncPipelineRuntimeEngine:
                             cached_results_by_index[job_index] = (job, session, proposal, draft_span)
                         else:
                             pending_jobs.append(job)
-                    pending_results = iter(
-                        execute_draft_jobs(
-                            jobs=pending_jobs,
-                            sessions_by_id=sessions_by_id,
-                            draft_runners=draft_runners,
-                            candidate_strategy=self.candidate_strategy,
-                            context=context,
-                            clock=recorder.clock,
+                    pending_verify_batches: list[tuple[VerifyBatch, list[CandidateProposal], int, Any, Any | None]] = []
+                    draft_parallelism = draft_parallelism_for(
+                        draft_runners=draft_runners,
+                        jobs=plan.draft_jobs,
+                        context=context,
+                    )
+                    online_queue_used = (
+                        _config_bool(context.method_config.get("sled_online_queue_enabled"), False)
+                        and _config_bool(context.method_config.get("sled_static_queue_enabled"), False)
+                        and len(active_sessions)
+                        >= _optional_int(context.method_config.get("sled_online_queue_min_request_count"), default=0)
+                        and len(draft_runners)
+                        >= _optional_int(context.method_config.get("sled_online_queue_min_worker_count"), default=0)
+                        and (
+                            _optional_int(context.method_config.get("sled_online_queue_max_worker_count"), default=0) <= 0
+                            or len(draft_runners)
+                            <= _optional_int(context.method_config.get("sled_online_queue_max_worker_count"), default=0)
                         )
                     )
-                    for job_index, job in enumerate(plan.draft_jobs):
-                        if job_index in cached_results_by_index:
-                            job, session, proposal, draft_span = cached_results_by_index[job_index]
-                        else:
-                            draft_result = next(pending_results)
-                            session = draft_result.session
-                            proposal = draft_result.proposal
-                            draft_span = recorder.record_completed(
+                    online_eager_proactive_enabled = (
+                        online_queue_used
+                        and _config_bool(
+                            context.method_config.get("sled_online_queue_eager_proactive_enabled"),
+                            True,
+                        )
+                    )
+                    online_eager_proactive_executor = (
+                        ThreadPoolExecutor(max_workers=max(1, min(int(draft_parallelism), len(plan.draft_jobs))))
+                        if online_eager_proactive_enabled and plan.draft_jobs
+                        else None
+                    )
+                    if online_queue_used:
+                        queue_batch_size = _optional_int(
+                            context.method_config.get("sled_online_queue_batch_size"),
+                            default=0,
+                        )
+                        if queue_batch_size is None or queue_batch_size <= 0:
+                            queue_batch_size = _optional_int(
+                                context.method_config.get("sled_batch_size"),
+                                default=len(plan.draft_jobs),
+                            )
+                        queue_batch_size = max(1, int(queue_batch_size))
+                        queue_max_wait_ms = _optional_float(
+                            context.method_config.get("sled_online_queue_max_wait_ms")
+                        )
+                        if queue_max_wait_ms is None:
+                            queue_max_wait_ms = _optional_float(context.method_config.get("sled_queue_max_wait_ms"))
+                        queue_pad_to_max_length = _config_bool(
+                            context.method_config.get("sled_queue_pad_to_max_length"),
+                            True,
+                        )
+                        queue: list[VerificationArrival] = []
+                        queue_batches: list[SLEDQueueBatch] = []
+
+                        def record_ready_proposal(
+                            *,
+                            job: Any,
+                            session: GenerationSession,
+                            proposal: CandidateProposal,
+                            draft_span: TimingSpan,
+                        ) -> None:
+                            proposals_by_request.setdefault(job.request_id, []).append(proposal)
+                            draft_spans_by_proposal[proposal.proposal_id] = draft_span
+                            request_results[job.request_id].proposals.append(proposal.proposal_id)
+                            _record_span_event(
+                                logger,
+                                recorder,
+                                draft_span,
+                                span_kind="leaf",
+                                attribution="request",
+                                tokens_out=proposal.draft_length or len(proposal.tokens),
+                                metadata=dict(proposal.metadata),
+                            )
+                            _record_detail_event_specs(
+                                logger,
+                                recorder,
+                                proposal.metadata.get("draft_token_forward_events", []),
+                                default_phase="draft.token_forward",
+                                method=method,
+                                plan_id=plan_id,
+                                run_id=run_id,
+                                round_id=round_index,
+                                request_id=session.request_id,
+                                session_id=session.request_id,
+                                worker_id=job.worker_id,
+                                proposal_id=proposal.proposal_id,
+                                attribution="request",
+                            )
+                            _record_detail_event_specs(
+                                logger,
+                                recorder,
+                                proposal.metadata.get("draft_cache_forward_events", []),
+                                default_phase="draft.cache_forward",
+                                method=method,
+                                plan_id=plan_id,
+                                run_id=run_id,
+                                round_id=round_index,
+                                request_id=session.request_id,
+                                session_id=session.request_id,
+                                worker_id=job.worker_id,
+                                proposal_id=proposal.proposal_id,
+                                attribution="request",
+                            )
+
+                        def submit_queue_batch(reason: str, dispatch_ms: float) -> None:
+                            if not queue:
+                                return
+                            arrivals = list(queue[:queue_batch_size])
+                            del queue[:queue_batch_size]
+                            queue_batch = StaticQueueBatchPlanner(
+                                batch_size=queue_batch_size,
+                                max_wait_ms=queue_max_wait_ms,
+                                pad_to_max_length=queue_pad_to_max_length,
+                            )._make_batch(arrivals, dispatch_ms, len(queue_batches), reason=reason)
+                            queue_batches.append(queue_batch)
+                            proposal_ids = [
+                                str(arrival.metadata["proposal_id"])
+                                for arrival in arrivals
+                                if arrival.metadata.get("proposal_id")
+                            ]
+                            proposals = [
+                                proposals_by_id[proposal_id]
+                                for proposal_id in proposal_ids
+                                if proposal_id in proposals_by_id
+                            ]
+                            if not proposals:
+                                return
+                            batch = VerifyBatch(
+                                batch_id=f"{plan_id}:sled-online-batch{len(queue_batches) - 1}",
+                                request_ids=[arrival.request_id for arrival in arrivals],
+                                proposal_ids=proposal_ids,
+                                metadata=_sled_queue_batch_metadata(
+                                    queue_batch,
+                                    target_batch_size=queue_batch_size,
+                                    pad_to_max_length=queue_pad_to_max_length,
+                                    max_wait_ms=queue_max_wait_ms,
+                                    online=True,
+                                ),
+                            )
+                            verify_submit_ns = perf_counter_ns()
+                            future = executor.submit(self.verifier.verify_batch, proposals, context)
+                            proactive_future = None
+                            if online_eager_proactive_executor is not None:
+                                proactive_future = online_eager_proactive_executor.submit(
+                                    execute_proactive_jobs,
+                                    proposals=proposals,
+                                    sessions_by_id=sessions_by_id,
+                                    draft_runners=draft_runners,
+                                    proactive_policy=self.proactive_policy,
+                                    context=context,
+                                    clock=recorder.clock,
+                                )
+                            pending_verify_batches.append((batch, proposals, verify_submit_ns, future, proactive_future))
+
+                        proposals_by_id: dict[str, CandidateProposal] = {}
+
+                        def run_pending_job(job: Any) -> tuple[Any, GenerationSession, CandidateProposal, int, int]:
+                            session = sessions_by_id[job.request_id]
+                            draft_runner = draft_runners[job.worker_id]
+                            job_context = context_for_draft_job(context, job)
+                            draft_start_ns = recorder.clock()
+                            proposal = self.candidate_strategy.propose(session, draft_runner, job.budget, job_context)
+                            draft_end_ns = recorder.clock()
+                            return job, session, proposal, draft_start_ns, draft_end_ns
+
+                        def record_generated_proposal(
+                            *,
+                            job: Any,
+                            session: GenerationSession,
+                            proposal: CandidateProposal,
+                            draft_start_ns: int,
+                            draft_end_ns: int,
+                        ) -> TimingSpan:
+                            return recorder.record_completed(
                                 phase="draft.generate",
                                 method=method,
                                 plan_id=plan_id,
@@ -174,91 +346,318 @@ class AsyncPipelineRuntimeEngine:
                                 proposal_id=proposal.proposal_id,
                                 metadata={
                                     "state": "READY_DRAFT",
-                                    "draft_parallelism": draft_result.parallelism,
-                                    "parallel_draft": draft_result.parallelism > 1,
+                                    "draft_parallelism": draft_parallelism,
+                                    "parallel_draft": draft_parallelism > 1,
+                                    "sled_online_queue": True,
                                 },
-                                start_ns=draft_result.start_ns,
-                                end_ns=draft_result.end_ns,
+                                start_ns=draft_start_ns,
+                                end_ns=draft_end_ns,
                             )
-                        proposals_by_request.setdefault(job.request_id, []).append(proposal)
-                        draft_spans_by_proposal[proposal.proposal_id] = draft_span
-                        request_results[job.request_id].proposals.append(proposal.proposal_id)
-                        _record_span_event(
-                            logger,
-                            recorder,
-                            draft_span,
-                            span_kind="leaf",
-                            attribution="request",
-                            tokens_out=proposal.draft_length or len(proposal.tokens),
-                            metadata=dict(proposal.metadata),
-                        )
-                        _record_detail_event_specs(
-                            logger,
-                            recorder,
-                            proposal.metadata.get("draft_token_forward_events", []),
-                            default_phase="draft.token_forward",
+
+                        def enqueue_ready_proposal(
+                            *,
+                            job: Any,
+                            session: GenerationSession,
+                            proposal: CandidateProposal,
+                            draft_span: TimingSpan,
+                        ) -> None:
+                            record_ready_proposal(job=job, session=session, proposal=proposal, draft_span=draft_span)
+                            proposals_by_id[proposal.proposal_id] = proposal
+                            arrival_ms = max(
+                                0.0,
+                                (int(draft_span.end_ns or round_span.start_ns) - int(round_span.start_ns)) / 1_000_000,
+                            )
+                            while (
+                                queue
+                                and queue_max_wait_ms is not None
+                                and float(queue[0].arrival_ms) + float(queue_max_wait_ms) <= arrival_ms
+                            ):
+                                submit_queue_batch("timeout", float(queue[0].arrival_ms) + float(queue_max_wait_ms))
+                            prefix_ids = proposal.metadata.get("prefix_ids") or []
+                            queue.append(
+                                VerificationArrival(
+                                    arrival_id=f"{len(queue_batches)}:{proposal.proposal_id}",
+                                    request_id=proposal.request_id,
+                                    device_id=str(proposal.worker_id or proposal.metadata.get("edge_device_worker_id") or "edge-unknown"),
+                                    arrival_ms=arrival_ms,
+                                    draft_length=len(proposal.tokens),
+                                    prompt_tokens=len(prefix_ids) if isinstance(prefix_ids, list) else 0,
+                                    metadata={
+                                        "proposal_id": proposal.proposal_id,
+                                        "worker_id": proposal.worker_id,
+                                        "arrival_source": "online_runtime_draft_completion",
+                                    },
+                                )
+                            )
+                            while len(queue) >= queue_batch_size:
+                                submit_queue_batch("batch_full", arrival_ms)
+
+                        if draft_parallelism <= 1:
+                            for job_index, job in enumerate(plan.draft_jobs):
+                                if job_index in cached_results_by_index:
+                                    job, session, proposal, draft_span = cached_results_by_index[job_index]
+                                else:
+                                    job, session, proposal, draft_start_ns, draft_end_ns = run_pending_job(job)
+                                    draft_span = record_generated_proposal(
+                                        job=job,
+                                        session=session,
+                                        proposal=proposal,
+                                        draft_start_ns=draft_start_ns,
+                                        draft_end_ns=draft_end_ns,
+                                    )
+                                enqueue_ready_proposal(
+                                    job=job,
+                                    session=session,
+                                    proposal=proposal,
+                                    draft_span=draft_span,
+                                )
+                        else:
+                            for job_index in sorted(cached_results_by_index):
+                                job, session, proposal, draft_span = cached_results_by_index[job_index]
+                                enqueue_ready_proposal(
+                                    job=job,
+                                    session=session,
+                                    proposal=proposal,
+                                    draft_span=draft_span,
+                                )
+                            if pending_jobs:
+                                with ThreadPoolExecutor(
+                                    max_workers=max(1, min(int(draft_parallelism), len(pending_jobs)))
+                                ) as draft_executor:
+                                    futures = [
+                                        draft_executor.submit(run_pending_job, job)
+                                        for job in pending_jobs
+                                    ]
+                                    pending_draft_futures = set(futures)
+                                    while pending_draft_futures:
+                                        wait_timeout_s = None
+                                        if queue and queue_max_wait_ms is not None:
+                                            next_timeout_ms = float(queue[0].arrival_ms) + float(queue_max_wait_ms)
+                                            now_ms = max(
+                                                0.0,
+                                                (int(recorder.clock()) - int(round_span.start_ns)) / 1_000_000,
+                                            )
+                                            wait_timeout_s = max(0.0, next_timeout_ms - now_ms) / 1000.0
+                                        done, pending_draft_futures = wait(
+                                            pending_draft_futures,
+                                            timeout=wait_timeout_s,
+                                            return_when=FIRST_COMPLETED,
+                                        )
+                                        if not done:
+                                            if queue and queue_max_wait_ms is not None:
+                                                submit_queue_batch(
+                                                    "timeout",
+                                                    float(queue[0].arrival_ms) + float(queue_max_wait_ms),
+                                                )
+                                            continue
+                                        for future in done:
+                                            job, session, proposal, draft_start_ns, draft_end_ns = future.result()
+                                            draft_span = record_generated_proposal(
+                                                job=job,
+                                                session=session,
+                                                proposal=proposal,
+                                                draft_start_ns=draft_start_ns,
+                                                draft_end_ns=draft_end_ns,
+                                            )
+                                            enqueue_ready_proposal(
+                                                job=job,
+                                                session=session,
+                                                proposal=proposal,
+                                                draft_span=draft_span,
+                                            )
+                        while queue:
+                            if queue_max_wait_ms is None:
+                                dispatch_ms = max(float(item.arrival_ms) for item in queue)
+                            else:
+                                dispatch_ms = max(
+                                    max(float(item.arrival_ms) for item in queue),
+                                    float(queue[0].arrival_ms) + float(queue_max_wait_ms),
+                                )
+                            submit_queue_batch("final_flush", dispatch_ms)
+
+                        planning_start_ns = recorder.clock()
+                        planning_span = recorder.record_completed(
+                            phase="scheduler.sled_static_queue",
                             method=method,
                             plan_id=plan_id,
                             run_id=run_id,
                             round_id=round_index,
-                            request_id=session.request_id,
-                            session_id=session.request_id,
-                            worker_id=job.worker_id,
-                            proposal_id=proposal.proposal_id,
-                            attribution="request",
+                            shared=True,
+                            start_ns=planning_start_ns,
+                            end_ns=recorder.clock(),
+                            metadata={
+                                "sled_static_queue": True,
+                                "sled_online_queue": True,
+                                "sled_online_queue_eager_proactive": bool(online_eager_proactive_executor is not None),
+                                "batch_size": queue_batch_size,
+                                "max_wait_ms": queue_max_wait_ms,
+                                "pad_to_max_length": queue_pad_to_max_length,
+                                "arrival_count": sum(len(batch.arrivals) for batch in queue_batches),
+                                "batch_count": len(queue_batches),
+                                "batches": [
+                                    {
+                                        "batch_id": f"{plan_id}:sled-online-batch{index}",
+                                        "request_ids": [arrival.request_id for arrival in queue_batch.arrivals],
+                                        "proposal_ids": [
+                                            str(arrival.metadata.get("proposal_id"))
+                                            for arrival in queue_batch.arrivals
+                                        ],
+                                        "metadata": _sled_queue_batch_metadata(
+                                            queue_batch,
+                                            target_batch_size=queue_batch_size,
+                                            pad_to_max_length=queue_pad_to_max_length,
+                                            max_wait_ms=queue_max_wait_ms,
+                                            online=True,
+                                        ),
+                                    }
+                                    for index, queue_batch in enumerate(queue_batches)
+                                ],
+                                "queue_summary": summarize_queue_batches(queue_batches),
+                            },
+                        )
+                        _record_span_event(
+                            logger,
+                            recorder,
+                            planning_span,
+                            span_kind="leaf",
+                            attribution="system",
+                            metadata=dict(planning_span.metadata),
+                        )
+                        if online_eager_proactive_executor is not None:
+                            online_eager_proactive_executor.shutdown(wait=True)
+                    else:
+                        pending_results = iter(
+                            execute_draft_jobs(
+                                jobs=pending_jobs,
+                                sessions_by_id=sessions_by_id,
+                                draft_runners=draft_runners,
+                                candidate_strategy=self.candidate_strategy,
+                                context=context,
+                                clock=recorder.clock,
+                            )
+                        )
+                        for job_index, job in enumerate(plan.draft_jobs):
+                            if job_index in cached_results_by_index:
+                                job, session, proposal, draft_span = cached_results_by_index[job_index]
+                            else:
+                                draft_result = next(pending_results)
+                                session = draft_result.session
+                                proposal = draft_result.proposal
+                                draft_span = recorder.record_completed(
+                                    phase="draft.generate",
+                                    method=method,
+                                    plan_id=plan_id,
+                                    run_id=run_id,
+                                    round_id=round_index,
+                                    request_id=session.request_id,
+                                    session_id=session.request_id,
+                                    worker_id=job.worker_id,
+                                    proposal_id=proposal.proposal_id,
+                                    metadata={
+                                        "state": "READY_DRAFT",
+                                        "draft_parallelism": draft_result.parallelism,
+                                        "parallel_draft": draft_result.parallelism > 1,
+                                    },
+                                    start_ns=draft_result.start_ns,
+                                    end_ns=draft_result.end_ns,
+                                )
+                            proposals_by_request.setdefault(job.request_id, []).append(proposal)
+                            draft_spans_by_proposal[proposal.proposal_id] = draft_span
+                            request_results[job.request_id].proposals.append(proposal.proposal_id)
+                            _record_span_event(
+                                logger,
+                                recorder,
+                                draft_span,
+                                span_kind="leaf",
+                                attribution="request",
+                                tokens_out=proposal.draft_length or len(proposal.tokens),
+                                metadata=dict(proposal.metadata),
+                            )
+                            _record_detail_event_specs(
+                                logger,
+                                recorder,
+                                proposal.metadata.get("draft_token_forward_events", []),
+                                default_phase="draft.token_forward",
+                                method=method,
+                                plan_id=plan_id,
+                                run_id=run_id,
+                                round_id=round_index,
+                                request_id=session.request_id,
+                                session_id=session.request_id,
+                                worker_id=job.worker_id,
+                                proposal_id=proposal.proposal_id,
+                                attribution="request",
+                            )
+                            _record_detail_event_specs(
+                                logger,
+                                recorder,
+                                proposal.metadata.get("draft_cache_forward_events", []),
+                                default_phase="draft.cache_forward",
+                                method=method,
+                                plan_id=plan_id,
+                                run_id=run_id,
+                                round_id=round_index,
+                                request_id=session.request_id,
+                                session_id=session.request_id,
+                                worker_id=job.worker_id,
+                                proposal_id=proposal.proposal_id,
+                                attribution="request",
+                            )
+
+                        attach_proposals_to_batches(
+                            plan.verify_batches,
+                            {
+                                request_id: [proposal.proposal_id for proposal in proposals]
+                                for request_id, proposals in proposals_by_request.items()
+                            },
+                        )
+                        proposals_by_id = {
+                            proposal.proposal_id: proposal
+                            for proposals in proposals_by_request.values()
+                            for proposal in proposals
+                        }
+
+                        verify_batches = _maybe_apply_sled_static_queue_batches(
+                            plan.verify_batches,
+                            proposals_by_id=proposals_by_id,
+                            draft_spans_by_proposal=draft_spans_by_proposal,
+                            round_start_ns=int(round_span.start_ns),
+                            context=context,
+                            logger=logger,
+                            recorder=recorder,
+                            method=method,
+                            plan_id=plan_id,
+                            run_id=run_id,
+                            round_id=round_index,
                         )
 
-                    attach_proposals_to_batches(
-                        plan.verify_batches,
-                        {
-                            request_id: [proposal.proposal_id for proposal in proposals]
-                            for request_id, proposals in proposals_by_request.items()
-                        },
-                    )
-                    proposals_by_id = {
-                        proposal.proposal_id: proposal
-                        for proposals in proposals_by_request.values()
-                        for proposal in proposals
-                    }
+                        for batch in verify_batches:
+                            proposals = [
+                                proposals_by_id[proposal_id]
+                                for proposal_id in batch.proposal_ids
+                                if proposal_id in proposals_by_id
+                            ]
+                            if not proposals:
+                                continue
 
-                    verify_batches = _maybe_apply_sled_static_queue_batches(
-                        plan.verify_batches,
-                        proposals_by_id=proposals_by_id,
-                        draft_spans_by_proposal=draft_spans_by_proposal,
-                        round_start_ns=int(round_span.start_ns),
-                        context=context,
-                        logger=logger,
-                        recorder=recorder,
-                        method=method,
-                        plan_id=plan_id,
-                        run_id=run_id,
-                        round_id=round_index,
-                    )
+                            verify_submit_ns = perf_counter_ns()
+                            future = executor.submit(self.verifier.verify_batch, proposals, context)
+                            pending_verify_batches.append((batch, proposals, verify_submit_ns, future, None))
 
-                    pending_verify_batches: list[tuple[VerifyBatch, list[CandidateProposal], int, Any]] = []
-                    for batch in verify_batches:
-                        proposals = [
-                            proposals_by_id[proposal_id]
-                            for proposal_id in batch.proposal_ids
-                            if proposal_id in proposals_by_id
-                        ]
-                        if not proposals:
-                            continue
-
-                        verify_submit_ns = perf_counter_ns()
-                        future = executor.submit(self.verifier.verify_batch, proposals, context)
-                        pending_verify_batches.append((batch, proposals, verify_submit_ns, future))
-
-                    for batch, proposals, verify_submit_ns, future in pending_verify_batches:
+                    for batch, proposals, verify_submit_ns, future, proactive_future in pending_verify_batches:
                         proactive_by_proposal: dict[str, CandidateProposal | None] = {}
                         proactive_spans: list[TimingSpan] = []
-                        proactive_results = execute_proactive_jobs(
-                            proposals=proposals,
-                            sessions_by_id=sessions_by_id,
-                            draft_runners=draft_runners,
-                            proactive_policy=self.proactive_policy,
-                            context=context,
-                            clock=recorder.clock,
+                        proactive_results = (
+                            proactive_future.result()
+                            if proactive_future is not None
+                            else execute_proactive_jobs(
+                                proposals=proposals,
+                                sessions_by_id=sessions_by_id,
+                                draft_runners=draft_runners,
+                                proactive_policy=self.proactive_policy,
+                                context=context,
+                                clock=recorder.clock,
+                            )
                         )
                         for proactive_result in proactive_results:
                             proposal = proactive_result.proposal
@@ -305,6 +704,21 @@ class AsyncPipelineRuntimeEngine:
                                     recorder,
                                     proactive.metadata.get("draft_token_forward_events", []),
                                     default_phase="draft.proactive_token_forward",
+                                    method=method,
+                                    plan_id=plan_id,
+                                    run_id=run_id,
+                                    round_id=round_index,
+                                    request_id=session.request_id,
+                                    session_id=session.request_id,
+                                    worker_id=runner_id,
+                                    proposal_id=proactive.proposal_id,
+                                    attribution="request",
+                                )
+                                _record_detail_event_specs(
+                                    logger,
+                                    recorder,
+                                    proactive.metadata.get("draft_cache_forward_events", []),
+                                    default_phase="draft.proactive_cache_forward",
                                     method=method,
                                     plan_id=plan_id,
                                     run_id=run_id,
@@ -523,6 +937,8 @@ class AsyncPipelineRuntimeEngine:
                                 stalled.add(session.request_id)
                             request_results[session.request_id].output_token_ids = list(session.generated_ids)
                             request_results[session.request_id].stop_reason = accept_result.stop_reason
+                            if session.is_finished and request_results[session.request_id].end_ns is None:
+                                request_results[session.request_id].end_ns = append_span.end_ns
 
                             request_draft_spans = [
                                 draft_spans_by_proposal[item.proposal_id]
@@ -743,6 +1159,43 @@ def _maybe_apply_sled_static_queue_batches(
         metadata=dict(planning_span.metadata),
     )
     return replanned
+
+
+def _sled_queue_batch_metadata(
+    queue_batch: SLEDQueueBatch,
+    *,
+    target_batch_size: int,
+    pad_to_max_length: bool,
+    max_wait_ms: float | None,
+    online: bool = False,
+) -> dict[str, Any]:
+    request_ids = [arrival.request_id for arrival in queue_batch.arrivals]
+    arrivals_by_request = {arrival.request_id: arrival for arrival in queue_batch.arrivals}
+    return {
+        "scheduler": "sled_static_queue",
+        "sled_static_queue": True,
+        "sled_online_queue": bool(online),
+        "dispatch_reason": queue_batch.metadata.get("dispatch_reason"),
+        "dispatch_ms": queue_batch.dispatch_ms,
+        "arrival_ms_by_request": {
+            request_id: arrivals_by_request[request_id].arrival_ms
+            for request_id in request_ids
+            if request_id in arrivals_by_request
+        },
+        "queue_wait_ms_by_request": dict(queue_batch.queue_wait_ms_by_request),
+        "avg_queue_wait_ms": (
+            sum(queue_batch.queue_wait_ms_by_request.values()) / len(queue_batch.queue_wait_ms_by_request)
+            if queue_batch.queue_wait_ms_by_request
+            else 0.0
+        ),
+        "max_queue_wait_ms": max(queue_batch.queue_wait_ms_by_request.values(), default=0.0),
+        "padded_draft_length": queue_batch.padded_draft_length,
+        "token_slots": queue_batch.token_slots,
+        "padding_token_count": queue_batch.padding_token_count,
+        "target_batch_size": int(target_batch_size),
+        "pad_to_max_length": bool(pad_to_max_length),
+        "max_wait_ms": max_wait_ms,
+    }
 
 
 @dataclass(frozen=True)

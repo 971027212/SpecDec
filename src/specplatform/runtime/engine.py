@@ -30,6 +30,17 @@ class RuntimeRequestResult:
     output_token_ids: list[int] = field(default_factory=list)
     proposals: list[str] = field(default_factory=list)
     stop_reason: str | None = None
+    start_ns: int | None = None
+    end_ns: int | None = None
+
+    @property
+    def e2e_latency_ms(self) -> float | None:
+        """Request-level end-to-end latency from submission to completion."""
+        if self.start_ns is None or self.end_ns is None:
+            return None
+        if self.end_ns < self.start_ns:
+            return None
+        return (int(self.end_ns) - int(self.start_ns)) / 1_000_000
 
 
 @dataclass
@@ -68,8 +79,12 @@ class RuntimeEngine:
         if self.timing_recorder is None:
             self.timing_recorder = recorder
         method = _method_label(context)
+        run_start_ns = recorder.clock()
         request_results = {
-            session.request_id: RuntimeRequestResult(request_id=session.request_id)
+            session.request_id: RuntimeRequestResult(
+                request_id=session.request_id,
+                start_ns=run_start_ns,
+            )
             for session in sessions
         }
         stalled: set[str] = set()
@@ -346,6 +361,8 @@ class RuntimeEngine:
                             stalled.add(session.request_id)
                         request_results[session.request_id].output_token_ids = list(session.generated_ids)
                         request_results[session.request_id].stop_reason = accept_result.stop_reason
+                        if session.is_finished and request_results[session.request_id].end_ns is None:
+                            request_results[session.request_id].end_ns = append_span.end_ns
                         draft_span = draft_spans_by_proposal[proposal.proposal_id]
                         generation_start = _min_start_ns(draft_span, verify_span, accept_span, append_span)
                         generation_end = _max_end_ns(draft_span, verify_span, accept_span, append_span)

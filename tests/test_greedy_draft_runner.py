@@ -94,6 +94,52 @@ class GreedyDraftRunnerTest(unittest.TestCase):
         self.assertEqual(generation.tokens, [])
         self.assertEqual(model.seen_prefixes, [])
 
+    def test_generate_tokens_prefers_graph_greedy_generation_when_available(self) -> None:
+        """qwen3_graph draft workers should not fall back to per-token full-prefix greedy calls."""
+
+        class GraphGreedyRunner(ScriptedCausalLMRunner):
+            def __init__(self) -> None:
+                super().__init__({})
+                self.graph_calls: list[dict[str, object]] = []
+
+            def backend_capabilities(self) -> ModelBackendCapabilities:
+                return ModelBackendCapabilities(
+                    backend_name="qwen3_graph",
+                    supports_kv_cache=True,
+                    supports_cuda_graph=True,
+                )
+
+            def generate_greedy_tokens_graph(self, **kwargs):
+                self.graph_calls.append(dict(kwargs))
+                return {
+                    "tokens": [5, 6],
+                    "metadata": {
+                        "graph_greedy_draft": True,
+                        "greedy_forward_kind": "qwen3_graph_persistent_greedy",
+                        "draft_token_forward_events": [{"phase": "draft.graph_greedy"}],
+                    },
+                }
+
+        model = GraphGreedyRunner()
+        runner = GreedyDraftRunner(model=model, runner_id="graph-worker")
+
+        generation = runner.generate_tokens(
+            prefix_ids=[1, 2],
+            max_tokens=2,
+            request_id="req-graph",
+            metadata={"draft_budget_id": "budget-graph"},
+        )
+
+        self.assertEqual(generation.tokens, [5, 6])
+        self.assertEqual(model.seen_prefixes, [])
+        self.assertEqual(len(model.graph_calls), 1)
+        self.assertEqual(model.graph_calls[0]["prefix_ids"], [1, 2])
+        self.assertEqual(model.graph_calls[0]["max_tokens"], 2)
+        self.assertIsNone(model.graph_calls[0]["confidence_threshold"])
+        self.assertTrue(generation.metadata["graph_greedy_draft"])
+        self.assertEqual(generation.metadata["runner_id"], "graph-worker")
+        self.assertEqual(generation.metadata["draft_budget_id"], "budget-graph")
+
     def test_generate_tokens_rejects_empty_prefix(self) -> None:
         """空 prefix 没有 causal context，应交给上游 session 初始化流程处理。"""
         model = ScriptedCausalLMRunner({})
@@ -132,6 +178,96 @@ class GreedyDraftRunnerTest(unittest.TestCase):
         self.assertEqual(generation.metadata["dynamic_stop_reason"], "confidence_below_threshold")
         self.assertTrue(generation.metadata["dynamic_drafting"])
         self.assertLess(generation.metadata["draft_confidences"][-1], 0.4)
+
+    def test_generate_tokens_until_confidence_drop_uses_graph_greedy_path(self) -> None:
+        """SLED confidence-drop drafting should share the persistent-KV greedy backend."""
+
+        class GraphConfidenceRunner(ScriptedCausalLMRunner):
+            def __init__(self) -> None:
+                super().__init__({})
+                self.graph_calls: list[dict[str, object]] = []
+
+            def backend_capabilities(self) -> ModelBackendCapabilities:
+                return ModelBackendCapabilities(
+                    backend_name="qwen3_graph",
+                    supports_kv_cache=True,
+                    supports_cuda_graph=True,
+                )
+
+            def generate_greedy_tokens_graph(self, **kwargs):
+                self.graph_calls.append(dict(kwargs))
+                return {
+                    "tokens": [8, 9],
+                    "metadata": {
+                        "graph_greedy_draft": True,
+                        "dynamic_drafting": True,
+                        "draft_confidences": [0.9, 0.2],
+                        "dynamic_stop_reason": "confidence_below_threshold",
+                    },
+                }
+
+        model = GraphConfidenceRunner()
+        runner = GreedyDraftRunner(model=model, runner_id="edge-graph")
+
+        generation = runner.generate_tokens_until_confidence_drop(
+            prefix_ids=[1],
+            max_tokens=4,
+            confidence_threshold=0.4,
+            request_id="req-sled",
+        )
+
+        self.assertEqual(generation.tokens, [8, 9])
+        self.assertEqual(model.seen_prefixes, [])
+        self.assertEqual(len(model.graph_calls), 1)
+        self.assertEqual(model.graph_calls[0]["prefix_ids"], [1])
+        self.assertEqual(model.graph_calls[0]["max_tokens"], 4)
+        self.assertEqual(model.graph_calls[0]["confidence_threshold"], 0.4)
+        self.assertEqual(generation.metadata["dynamic_stop_reason"], "confidence_below_threshold")
+        self.assertEqual(generation.metadata["draft_confidences"], [0.9, 0.2])
+        self.assertTrue(generation.metadata["graph_greedy_draft"])
+
+    def test_generate_tokens_until_confidence_drop_zero_threshold_uses_fast_greedy_path(self) -> None:
+        """A zero SLED threshold is fixed-length drafting and should not request confidence scores."""
+
+        class GraphNoConfidenceRunner(ScriptedCausalLMRunner):
+            def __init__(self) -> None:
+                super().__init__({})
+                self.graph_calls: list[dict[str, object]] = []
+
+            def backend_capabilities(self) -> ModelBackendCapabilities:
+                return ModelBackendCapabilities(
+                    backend_name="qwen3_graph",
+                    supports_kv_cache=True,
+                    supports_cuda_graph=True,
+                )
+
+            def generate_greedy_tokens_graph(self, **kwargs):
+                self.graph_calls.append(dict(kwargs))
+                return {
+                    "tokens": [8, 9, 10],
+                    "metadata": {
+                        "graph_greedy_draft": True,
+                        "draft_token_forward_events": [],
+                    },
+                }
+
+        model = GraphNoConfidenceRunner()
+        runner = GreedyDraftRunner(model=model, runner_id="edge-graph")
+
+        generation = runner.generate_tokens_until_confidence_drop(
+            prefix_ids=[1],
+            max_tokens=3,
+            confidence_threshold=0.0,
+            request_id="req-sled",
+        )
+
+        self.assertEqual(generation.tokens, [8, 9, 10])
+        self.assertEqual(len(model.graph_calls), 1)
+        self.assertIsNone(model.graph_calls[0]["confidence_threshold"])
+        self.assertEqual(generation.metadata["confidence_threshold"], 0.0)
+        self.assertEqual(generation.metadata["dynamic_stop_reason"], "max_tokens")
+        self.assertEqual(generation.metadata["confidence_fast_path"], "threshold_non_positive")
+        self.assertEqual(generation.metadata["draft_confidences"], [])
 
     def test_topk_tree_runner_batches_frontier_by_depth(self) -> None:
         """SpecEdge tree draft should expand same-depth frontier with one top-k batch."""

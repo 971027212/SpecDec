@@ -221,7 +221,46 @@ class DiPSDSolverTest(unittest.TestCase):
         self.assertEqual(len(hints.metadata["preferred_batch_metadata"]), len(hints.preferred_batches))
         self.assertTrue(all(length > 0 for length in hints.draft_lengths.values()))
 
-    def test_policy_can_hybrid_single_batch_small_request_sets(self) -> None:
+    def test_policy_can_prioritize_quality_in_worker_assignment_order(self) -> None:
+        sessions = [SessionStub("r1", 6), SessionStub("r2", 6)]
+        resources = {
+            "draft_worker_ids": ["fast-low-quality", "slow-high-quality"],
+            "draft_worker_metadata": {
+                "fast-low-quality": {
+                    "speed_profile": {
+                        "relative_speed": 3.0,
+                        "latency_ms": 1.0,
+                        "quality": 0.75,
+                    }
+                },
+                "slow-high-quality": {
+                    "speed_profile": {
+                        "relative_speed": 1.0,
+                        "latency_ms": 4.0,
+                        "quality": 0.95,
+                    }
+                },
+            },
+        }
+
+        hints = DiPSDPlanningPolicy(
+            max_draft_length=3,
+            initial_draft_length=2,
+            max_batch_count=2,
+        ).plan(
+            sessions,
+            resources=resources,
+            history={},
+            context=RuntimeContext(method_config={"dip_sd_worker_assignment_strategy": "quality_latency"}),
+        )
+
+        self.assertEqual(
+            hints.metadata["worker_assignment_order"],
+            ["slow-high-quality", "fast-low-quality"],
+        )
+        self.assertEqual(hints.worker_preferences["r1"], "slow-high-quality")
+
+    def test_policy_can_dip_sd_single_batch_small_request_sets(self) -> None:
         """实验平台可把小并发 DiP-SD 计划落成真实 batched verification。"""
         sessions = [SessionStub("r1", 6), SessionStub("r2", 6)]
         resources = {"draft_worker_ids": ["w0", "w1"], "draft_worker_metadata": {}}
@@ -240,8 +279,8 @@ class DiPSDSolverTest(unittest.TestCase):
         self.assertEqual(hints.preferred_batches, [["r1", "r2"]])
         self.assertEqual(hints.metadata["planned_batch_count"], 1)
         self.assertEqual(hints.metadata["solver_planned_batch_count"], 2)
-        self.assertTrue(hints.metadata["hybrid_single_batch_applied"])
-        self.assertEqual(hints.metadata["hybrid_single_batch_reason"], "small_request_batching")
+        self.assertTrue(hints.metadata["dip_sd_single_batch_applied"])
+        self.assertEqual(hints.metadata["dip_sd_single_batch_reason"], "small_request_batching")
         self.assertEqual(hints.metadata["preferred_batch_metadata"][0]["request_ids"], ["r1", "r2"])
 
     def test_policy_exposes_solver_backend_audit_metadata(self) -> None:
@@ -440,10 +479,11 @@ class DiPSDSolverTest(unittest.TestCase):
                 "dip_sd_offline_plan_table": {
                     "default": {
                         "draft_lengths": 2,
+                        "worker_preferences": ["w1", "w0"],
                         "preferred_batches": "single_batch",
                         "solver_planned_batch_count": 2,
-                        "hybrid_single_batch_applied": True,
-                        "hybrid_single_batch_reason": "offline_small_request_batching",
+                        "dip_sd_single_batch_applied": True,
+                        "dip_sd_single_batch_reason": "offline_small_request_batching",
                         "source": "unit-test-table",
                     }
                 },
@@ -459,6 +499,7 @@ class DiPSDSolverTest(unittest.TestCase):
             )
 
         self.assertEqual(hints.draft_lengths, {"r1": 2, "r2": 2})
+        self.assertEqual(hints.worker_preferences, {"r1": "w1", "r2": "w0"})
         self.assertEqual(hints.preferred_batches, [["r1", "r2"]])
         self.assertFalse(hints.metadata["solver_active"])
         self.assertFalse(hints.metadata["online_solver_enabled"])
@@ -466,6 +507,154 @@ class DiPSDSolverTest(unittest.TestCase):
         self.assertTrue(hints.metadata["solver_cache_hit"])
         self.assertEqual(hints.metadata["solver_backend_name"], "offline_plan_table")
         self.assertEqual(hints.metadata["solver_planned_batch_count"], 2)
+
+    def test_policy_can_prefer_offline_table_before_online_solver(self) -> None:
+        sessions = [SessionStub("r1", 6), SessionStub("r2", 6)]
+        resources = {"draft_worker_ids": ["w0", "w1"], "draft_worker_metadata": {}}
+        context = RuntimeContext(
+            method_config={
+                "dip_sd_solver": "paper_milp_or_dinkelbach",
+                "dip_sd_no_online_solver": False,
+                "dip_sd_offline_plan_table_prefer": True,
+                "dip_sd_max_draft_length": 4,
+                "dip_sd_offline_plan_table": {
+                    "default": {
+                        "draft_lengths": [2, 3],
+                        "preferred_batches": [[0, 1]],
+                        "solver_planned_batch_count": 1,
+                        "source": "unit-test-hybrid-table",
+                    }
+                },
+            }
+        )
+
+        with patch.object(DiPSDSolver, "solve", side_effect=AssertionError("online solver called")):
+            hints = DiPSDPlanningPolicy(max_draft_length=4, initial_draft_length=2).plan(
+                sessions,
+                resources=resources,
+                history={},
+                context=context,
+            )
+
+        self.assertEqual(hints.draft_lengths, {"r1": 2, "r2": 3})
+        self.assertEqual(hints.preferred_batches, [["r1", "r2"]])
+        self.assertTrue(hints.metadata["offline_plan_table_hit"])
+        self.assertFalse(hints.metadata["online_solver_enabled"])
+        self.assertEqual(hints.metadata["requested_solver_mode"], "paper_milp_or_dinkelbach")
+        self.assertEqual(hints.metadata["solver_backend_name"], "offline_plan_table")
+
+    def test_policy_scopes_offline_table_by_original_cell_shape(self) -> None:
+        sessions = [SessionStub("r1", 6), SessionStub("r2", 6)]
+        resources = {"draft_worker_ids": ["w0", "w1"], "draft_worker_metadata": {}}
+        context = RuntimeContext(
+            run_config={
+                "initial_request_count": 8,
+                "initial_draft_worker_count": 2,
+            },
+            method_config={
+                "dip_sd_solver": "offline_table",
+                "dip_sd_no_online_solver": True,
+                "dip_sd_max_draft_length": 4,
+                "dip_sd_adaptive_draft_length_enabled": False,
+                "dip_sd_ready_aware_rebatch_enabled": False,
+                "dip_sd_offline_plan_cell_scope_enabled": True,
+                "dip_sd_offline_plan_table": {
+                    "entries": {
+                        "requests=2|workers=2|max_new=0|remaining=6|prefix<=32": {
+                            "draft_lengths": [2, 2],
+                            "preferred_batches": [[0, 1]],
+                            "source": "standalone-rc2",
+                        },
+                        "cell_requests=8|cell_workers=2|requests=2|workers=2|max_new=0|remaining=6|prefix<=32": {
+                            "draft_lengths": [4, 3],
+                            "preferred_batches": [[1], [0]],
+                            "source": "tail-of-rc8",
+                        },
+                    }
+                },
+            },
+        )
+
+        with patch.object(DiPSDSolver, "solve", side_effect=AssertionError("online solver called")):
+            hints = DiPSDPlanningPolicy(max_draft_length=4, initial_draft_length=2).plan(
+                sessions,
+                resources=resources,
+                history={},
+                context=context,
+            )
+
+        self.assertEqual(hints.draft_lengths, {"r1": 4, "r2": 3})
+        self.assertEqual(hints.preferred_batches, [["r2"], ["r1"]])
+        self.assertTrue(hints.metadata["offline_plan_table_hit"])
+        self.assertEqual(hints.metadata["offline_plan_source"], "tail-of-rc8")
+        self.assertIn("cell_requests=8|cell_workers=2", hints.metadata["offline_plan_shape_key"])
+
+    def test_policy_prefer_offline_table_miss_uses_online_solver(self) -> None:
+        sessions = [SessionStub("r1", 6), SessionStub("r2", 6)]
+        resources = {"draft_worker_ids": ["w0", "w1"], "draft_worker_metadata": {}}
+
+        hints = DiPSDPlanningPolicy(max_draft_length=3, initial_draft_length=2, max_batch_count=2).plan(
+            sessions,
+            resources=resources,
+            history={},
+            context=RuntimeContext(
+                method_config={
+                    "dip_sd_solver": "dinkelbach",
+                    "dip_sd_no_online_solver": False,
+                    "dip_sd_offline_plan_table_prefer": True,
+                    "dip_sd_offline_plan_table": {"entries": {}},
+                }
+            ),
+        )
+
+        self.assertFalse(hints.metadata["offline_plan_table_hit"])
+        self.assertTrue(hints.metadata["online_solver_enabled"])
+        self.assertTrue(hints.metadata["solver_active"])
+        self.assertEqual(hints.metadata["solver_mode"], "dinkelbach")
+        self.assertEqual(hints.metadata["solver_backend_name"], "dinkelbach_coordinate")
+
+    def test_policy_replays_offline_plan_when_only_max_new_differs(self) -> None:
+        sessions = [SessionStub("r1", 6), SessionStub("r2", 6)]
+        for session in sessions:
+            session.max_new_tokens = 16
+        resources = {"draft_worker_ids": ["w0", "w1"], "draft_worker_metadata": {}}
+        context = RuntimeContext(
+            method_config={
+                "dip_sd_solver": "offline_table",
+                "dip_sd_no_online_solver": True,
+                "dip_sd_initial_draft_length": 4,
+                "dip_sd_max_draft_length": 4,
+                "dip_sd_offline_plan_prefix_bucket": 32,
+                "dip_sd_offline_plan_table": {
+                    "entries": {
+                        "requests=2|workers=2|max_new=8|remaining=6|prefix<=32": {
+                            "draft_lengths": [3, 2],
+                            "preferred_batches": [[0, 1]],
+                            "solver_planned_batch_count": 1,
+                            "source": "unit-test-compatible-table",
+                        }
+                    }
+                },
+            }
+        )
+
+        with patch.object(DiPSDSolver, "solve", side_effect=AssertionError("online solver called")):
+            hints = DiPSDPlanningPolicy(max_draft_length=4, initial_draft_length=4).plan(
+                sessions,
+                resources=resources,
+                history={},
+                context=context,
+            )
+
+        self.assertEqual(hints.draft_lengths, {"r1": 3, "r2": 2})
+        self.assertEqual(hints.preferred_batches, [["r1", "r2"]])
+        self.assertTrue(hints.metadata["offline_plan_table_hit"])
+        self.assertEqual(hints.metadata["solver_backend_name"], "offline_plan_table")
+        self.assertEqual(
+            hints.metadata["offline_plan_compatible_shape_key"],
+            "requests=2|workers=2|max_new=8|remaining=6|prefix<=32",
+        )
+        self.assertEqual(hints.metadata["offline_plan_compatible_shape_match"], "ignore_max_new")
 
     def test_policy_adapts_slow_worker_lengths_and_rebatches_by_ready_time(self) -> None:
         sessions = [SessionStub(f"r{index}", 6) for index in range(4)]

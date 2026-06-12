@@ -25,16 +25,20 @@ from specplatform.config import load_config
 
 NETWORK_PROFILES: dict[str, dict[str, Any]] = {
     "observe": {"mode": "observe"},
+    "rtt15": {"mode": "observe", "rtt_ms": 15.0},
+    "rtt40": {"mode": "observe", "rtt_ms": 40.0},
+    "rtt50": {"mode": "observe", "rtt_ms": 50.0},
     "low_uplink": {"mode": "observe", "uplink_mbps": 10.0},
     "high_rtt": {"mode": "observe", "rtt_ms": 80.0},
 }
 
 PHASE_CATEGORIES = ("scheduler", "draft", "verify", "accept", "session", "runtime", "other")
+FOUR_METHODS = ("target_only", "specedge_pipeline", "sled_async", "dip_sd")
+SPECULATIVE_METHODS = ("specedge_pipeline", "sled_async", "dip_sd")
 MATRIX_COMPARISON_PLOT_NAMES = (
     "matrix_runtime_by_method",
     "matrix_runtime_by_depth",
     "matrix_speedup_vs_target_only",
-    "matrix_speedup_vs_tree_stop_wait",
     "matrix_verify_batch_size",
     "matrix_server_idle_gap",
     "matrix_sled_wstgr",
@@ -46,12 +50,14 @@ MATRIX_COMPARISON_PLOT_NAMES = (
     "matrix_phase_distribution",
     "matrix_speedup_heatmap_specedge_vs_target",
     "matrix_speedup_heatmap_sled_vs_target",
+    "matrix_speedup_heatmap_dip_sd_vs_target",
+    "matrix_bottleneck_diagnostics",
 )
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run SpecEdge/DiP-SD/SLED experiment matrix.")
-    parser.add_argument("--base-config", default="configs/specedge_dipsd_sled_multidraft_smoke.yaml")
+    parser.add_argument("--base-config", default="configs/four_method_compare_1xa100.yaml")
     parser.add_argument("--output-dir", default="experiments/method_matrix/latest")
     parser.add_argument("--request-counts", default="1,2,4,8,16")
     parser.add_argument("--draft-worker-counts", default="1,2,4")
@@ -102,6 +108,22 @@ def build_parser() -> argparse.ArgumentParser:
         default="1,2,4,8",
         help="Comma-separated tree depths, or 'locked'/'base' to preserve the base config depth.",
     )
+    parser.add_argument(
+        "--tree-branch-widths",
+        default="locked",
+        help="Comma-separated SpecEdge tree branch widths, or 'locked'/'base' to preserve the base config.",
+    )
+    parser.add_argument(
+        "--tree-max-budgets",
+        default="locked",
+        help="Comma-separated SpecEdge tree node budgets, or 'locked'/'base' to preserve the base config.",
+    )
+    parser.add_argument(
+        "--proactive-depth",
+        type=int,
+        default=3,
+        help="SpecEdge proactive draft depth. Kept separate from --depths so tree/pipeline sweeps do not inflate proactive work.",
+    )
     parser.add_argument("--max-new-tokens", type=int, default=None)
     parser.add_argument(
         "--max-new-token-counts",
@@ -109,6 +131,71 @@ def build_parser() -> argparse.ArgumentParser:
         help="Comma-separated max_new_tokens sweep such as 8,16,32,64. Overrides --max-new-tokens as a matrix dimension.",
     )
     parser.add_argument("--network-profiles", default="observe,low_uplink,high_rtt")
+    parser.add_argument(
+        "--network-depth-pairs",
+        default=None,
+        help=(
+            "Comma-separated network/depth pairs such as rtt15:7,rtt40:5,rtt50:4. "
+            "When set, depth and network are paired instead of crossed."
+        ),
+    )
+    parser.add_argument(
+        "--sled-online-queue",
+        action="store_true",
+        help="Force SLED static+online queue scheduling on for SLED paper-aligned latency runs.",
+    )
+    parser.add_argument("--sled-online-queue-min-request-count", type=int, default=None)
+    parser.add_argument("--sled-online-queue-min-worker-count", type=int, default=None)
+    parser.add_argument("--sled-online-queue-max-worker-count", type=int, default=None)
+    parser.add_argument("--sled-online-queue-batch-size", type=int, default=None)
+    parser.add_argument("--sled-online-queue-max-wait-ms", type=float, default=None)
+    parser.add_argument("--sled-static-queue-max-wait-ms", type=float, default=None)
+    parser.add_argument(
+        "--sled-confidence-threshold",
+        type=float,
+        default=None,
+        help=(
+            "Override SLED confidence-triggered dynamic drafting threshold. "
+            "This also updates sled.adaptive_confidence_threshold.threshold so "
+            "paper-valid threshold sweeps use one consistent value."
+        ),
+    )
+    parser.add_argument(
+        "--sled-max-speculation-tokens",
+        type=int,
+        default=None,
+        help=(
+            "Override SLED confidence-triggered dynamic drafting max length. "
+            "When --sled-adaptive-max-speculation-tokens is omitted, this also "
+            "updates sled.adaptive_max_speculation.tokens so length sweeps use "
+            "one consistent cap."
+        ),
+    )
+    parser.add_argument(
+        "--sled-adaptive-max-speculation-tokens",
+        type=int,
+        default=None,
+        help="Override sled.adaptive_max_speculation.tokens separately from the base max length.",
+    )
+    parser.add_argument(
+        "--dip-sd-paper-settings",
+        action="store_true",
+        help="Apply paper-like DiP-SD solver/planning defaults for paper-aligned latency runs.",
+    )
+    parser.add_argument("--dip-sd-solver", default=None)
+    parser.add_argument("--dip-sd-online-solver", action="store_true")
+    parser.add_argument("--dip-sd-max-draft-length", type=int, default=None)
+    parser.add_argument("--dip-sd-initial-draft-length", type=int, default=None)
+    parser.add_argument("--dip-sd-min-draft-length", type=int, default=None)
+    parser.add_argument("--dip-sd-min-batch-count", type=int, default=None)
+    parser.add_argument("--dip-sd-max-batch-count", type=int, default=None)
+    parser.add_argument("--dip-sd-alpha", type=float, default=None)
+    parser.add_argument("--dip-sd-comm-latency-ms", type=float, default=None)
+    parser.add_argument("--dip-sd-clear-offline-plan-table", action="store_true")
+    parser.add_argument("--dip-sd-offline-plan-table-file", default=None)
+    parser.add_argument("--target-linear-verify-backend", default=None)
+    parser.add_argument("--target-linear-batch-session-max-group-size", type=int, default=None)
+    parser.add_argument("--target-tree-verify-mode", default=None)
     parser.add_argument("--methods", default="target_only,specedge_pipeline,sled_async,dip_sd")
     parser.add_argument("--plot-formats", default="png,svg")
     parser.add_argument("--summary-plot-formats", default=None)
@@ -168,33 +255,46 @@ def main() -> None:
     config_dir.mkdir(parents=True, exist_ok=True)
     run_root.mkdir(parents=True, exist_ok=True)
     log_dir.mkdir(parents=True, exist_ok=True)
+    methods = _str_list(args.methods)
+    _validate_public_methods(methods)
+    sled_queue_overrides = _sled_queue_overrides(args)
+    dip_sd_overrides = _dip_sd_overrides(args)
 
     rows: list[dict[str, Any]] = []
+    depth_max_network_values = _depth_max_network_values(args)
+    tree_branch_width_values = _optional_int_values(args.tree_branch_widths)
+    tree_max_budget_values = _optional_int_values(args.tree_max_budgets)
     if args.request_draft_pairs:
         request_draft_pairs = _request_draft_pairs(args.request_draft_pairs)
         combinations = [
-            (request_count, worker_count, depth, max_new_tokens, network_profile_name)
+            (request_count, worker_count, depth, max_new_tokens, network_profile_name, tree_branch_width, tree_max_budget)
             for request_count, worker_count in request_draft_pairs
-            for depth in _depth_values(args.depths)
-            for max_new_tokens in _max_new_token_counts(args)
-            for network_profile_name in _str_list(args.network_profiles)
+            for depth, max_new_tokens, network_profile_name in depth_max_network_values
+            for tree_branch_width in tree_branch_width_values
+            for tree_max_budget in tree_max_budget_values
         ]
     else:
-        combinations = list(
-            itertools.product(
+        combinations = [
+            (request_count, worker_count, depth, max_new_tokens, network_profile_name, tree_branch_width, tree_max_budget)
+            for request_count, worker_count in itertools.product(
                 _int_list(args.request_counts),
                 _int_list(args.draft_worker_counts),
-                _depth_values(args.depths),
-                _max_new_token_counts(args),
-                _str_list(args.network_profiles),
             )
-        )
+            for depth, max_new_tokens, network_profile_name in depth_max_network_values
+            for tree_branch_width in tree_branch_width_values
+            for tree_max_budget in tree_max_budget_values
+        ]
     if args.max_cells is not None:
         combinations = combinations[: max(0, int(args.max_cells))]
-    for request_count, worker_count, depth, max_new_tokens, network_profile_name in combinations:
+    for request_count, worker_count, depth, max_new_tokens, network_profile_name, tree_branch_width, tree_max_budget in combinations:
         max_new_label = "base" if max_new_tokens is None else str(max_new_tokens)
         depth_label = "locked" if depth is None else str(depth)
-        run_id = f"rc{request_count}_dw{worker_count}_d{depth_label}_mt{max_new_label}_{network_profile_name}"
+        branch_width_label = "locked" if tree_branch_width is None else str(tree_branch_width)
+        max_budget_label = "locked" if tree_max_budget is None else str(tree_max_budget)
+        tree_slug = ""
+        if tree_branch_width is not None or tree_max_budget is not None:
+            tree_slug = f"_bw{branch_width_label}_mb{max_budget_label}"
+        run_id = f"rc{request_count}_dw{worker_count}_d{depth_label}_mt{max_new_label}{tree_slug}_{network_profile_name}"
         run_output = run_root / run_id
         config = _matrix_config(
             base_config,
@@ -211,13 +311,23 @@ def main() -> None:
             worker_torch_dtypes=_optional_str_list(args.draft_worker_torch_dtypes),
             worker_draft_types=_optional_str_list(args.draft_worker_draft_types),
             depth=depth,
+            tree_branch_width=tree_branch_width,
+            tree_max_budget=tree_max_budget,
+            proactive_depth=args.proactive_depth,
             network_profile_name=network_profile_name,
-            methods=_str_list(args.methods),
+            methods=methods,
             plot_formats=args.plot_formats,
             disable_plots=not single_plots_enabled,
             max_new_tokens=max_new_tokens,
+            sled_queue_overrides=sled_queue_overrides,
+            dip_sd_overrides=dip_sd_overrides,
+            target_linear_verify_backend=args.target_linear_verify_backend,
+            target_linear_batch_session_max_group_size=args.target_linear_batch_session_max_group_size,
+            target_tree_verify_mode=args.target_tree_verify_mode,
         )
         recorded_depth = _configured_depth(config, requested_depth=depth)
+        recorded_tree_branch_width = _configured_tree_value(config, "branch_width", requested_value=tree_branch_width)
+        recorded_tree_max_budget = _configured_tree_value(config, "max_budget", requested_value=tree_max_budget)
         worker_summary = _worker_config_summary_from_config(config)
         config_path = config_dir / f"{run_id}.yaml"
         config_path.write_text(yaml.safe_dump(config, sort_keys=False, allow_unicode=True), encoding="utf-8")
@@ -234,6 +344,8 @@ def main() -> None:
                     config_path,
                     worker_summary=worker_summary,
                     max_new_tokens=max_new_tokens,
+                    tree_branch_width=recorded_tree_branch_width,
+                    tree_max_budget=recorded_tree_max_budget,
                 )
             )
             continue
@@ -254,6 +366,8 @@ def main() -> None:
                     run_output,
                     worker_summary=artifact_worker_summary,
                     max_new_tokens=max_new_tokens,
+                    tree_branch_width=recorded_tree_branch_width,
+                    tree_max_budget=recorded_tree_max_budget,
                 )
             )
             continue
@@ -283,6 +397,8 @@ def main() -> None:
                 log_path=log_path,
                 returncode=exc.returncode,
                 worker_summary=worker_summary,
+                tree_branch_width=recorded_tree_branch_width,
+                tree_max_budget=recorded_tree_max_budget,
             )
             rows.append(failure_row)
             _write_matrix_outputs(rows, output_dir)
@@ -302,6 +418,8 @@ def main() -> None:
                 run_output,
                 worker_summary=_worker_config_summary_from_artifacts(run_output) or worker_summary,
                 max_new_tokens=max_new_tokens,
+                tree_branch_width=recorded_tree_branch_width,
+                tree_max_budget=recorded_tree_max_budget,
             )
         )
         print(f"[matrix] done {run_id} log={log_path}", flush=True)
@@ -343,6 +461,14 @@ def _matrix_config(
     plot_formats: str,
     disable_plots: bool,
     max_new_tokens: int | None = None,
+    tree_branch_width: int | None = None,
+    tree_max_budget: int | None = None,
+    proactive_depth: int | None = None,
+    sled_queue_overrides: dict[str, Any] | None = None,
+    dip_sd_overrides: dict[str, Any] | None = None,
+    target_linear_verify_backend: str | None = None,
+    target_linear_batch_session_max_group_size: int | None = None,
+    target_tree_verify_mode: str | None = None,
 ) -> dict[str, Any]:
     config = deepcopy(base_config)
     config.setdefault("run", {})
@@ -380,11 +506,34 @@ def _matrix_config(
         config["draft"].pop("workers", None)
     config.setdefault("tree", {})
     config.setdefault("pipeline", {})
+    if proactive_depth is not None:
+        config["pipeline"]["proactive_depth"] = int(proactive_depth)
+    else:
+        config["pipeline"].setdefault("proactive_depth", 3)
     if depth is not None:
         config["tree"]["max_depth"] = depth
         config["pipeline"]["max_depth"] = max(depth, int(config["pipeline"].get("max_depth", depth)))
-        config["pipeline"]["proactive_depth"] = depth
+    if tree_branch_width is not None:
+        config["tree"]["branch_width"] = int(tree_branch_width)
+    if tree_max_budget is not None:
+        config["tree"]["max_budget"] = int(tree_max_budget)
+    if (
+        target_linear_verify_backend is not None
+        or target_linear_batch_session_max_group_size is not None
+        or target_tree_verify_mode is not None
+    ):
+        config.setdefault("target", {})
+    if target_linear_verify_backend is not None:
+        config["target"]["linear_verify_backend"] = str(target_linear_verify_backend)
+    if target_linear_batch_session_max_group_size is not None:
+        config["target"]["linear_batch_session_max_group_size"] = int(
+            target_linear_batch_session_max_group_size
+        )
+    if target_tree_verify_mode is not None:
+        config["target"]["tree_verify_mode"] = str(target_tree_verify_mode)
     config["transport"] = dict(NETWORK_PROFILES[network_profile_name])
+    _apply_sled_queue_overrides(config, sled_queue_overrides or {})
+    _apply_dip_sd_overrides(config, dip_sd_overrides or {})
     config.setdefault("plots", {})
     config["plots"]["formats"] = plot_formats
     config["plots"]["disabled"] = disable_plots
@@ -408,6 +557,20 @@ def _resolve_matrix_relative_paths(config: dict[str, Any], *, base_config_path: 
             dip_sd[key] = str((Path(base_config_path).expanduser().resolve().parent / path).resolve())
         else:
             dip_sd[key] = str(path.resolve())
+    for key in ("offline_plan_table_files", "offline_plan_table_paths"):
+        raw = dip_sd.get(key)
+        if raw is None:
+            continue
+        resolved_paths: list[str] = []
+        for item in _str_list(raw) if isinstance(raw, str) else [str(value) for value in raw if str(value).strip()]:
+            path = Path(str(item)).expanduser()
+            if path.is_absolute():
+                resolved_paths.append(str(path))
+            elif base_config_path is not None:
+                resolved_paths.append(str((Path(base_config_path).expanduser().resolve().parent / path).resolve()))
+            else:
+                resolved_paths.append(str(path.resolve()))
+        dip_sd[key] = resolved_paths
 
 
 def _apply_cell_graph_batch_size(config: dict[str, Any], *, request_count: int, worker_count: int) -> None:
@@ -729,12 +892,14 @@ def _summary_rows(
     worker_count: int,
     worker_mode: str,
     worker_speed_profile: str,
-    depth: int,
+    depth: int | None,
     network_profile_name: str,
     run_output: Path,
     *,
     worker_summary: dict[str, Any] | None = None,
     max_new_tokens: int | None = None,
+    tree_branch_width: int | None = None,
+    tree_max_budget: int | None = None,
 ) -> list[dict[str, Any]]:
     summary_path = run_output / "combined_summary.json"
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
@@ -742,9 +907,11 @@ def _summary_rows(
     rows: list[dict[str, Any]] = []
     efficiency = dict(summary.get("method_efficiency") or {})
     matches = dict(summary.get("matches_target_only") or {})
+    correctness = dict(summary.get("correctness_evaluation") or {})
     reproduction = dict(summary.get("method_reproduction") or {})
     for method, metrics in efficiency.items():
         reproduction_row = _flatten_reproduction_status(reproduction.get(method))
+        correctness_row = _flatten_correctness_evaluation(correctness.get(method))
         row = {
             "run_id": run_id,
             "method": method,
@@ -754,8 +921,11 @@ def _summary_rows(
             "worker_speed_profile": worker_speed_profile,
             "depth": depth,
             "max_new_tokens": max_new_tokens,
+            "tree_branch_width": tree_branch_width,
+            "tree_max_budget": tree_max_budget,
             "network_profile": network_profile_name,
             "matches_target_only": matches.get(method),
+            **correctness_row,
             **reproduction_row,
         }
         row.update(worker_summary)
@@ -764,12 +934,22 @@ def _summary_rows(
             "proposal_count",
             "runtime_round_total_ms",
             "http_total_ms",
+            "effective_total_ms",
+            "completed_request_count",
+            "mean_e2e_latency_per_request_ms",
+            "max_e2e_latency_per_request_ms",
+            "min_e2e_latency_per_request_ms",
+            "wall_time_per_request_proxy_ms",
+            "inter_token_latency_proxy_ms",
             "wstgr_tokens_per_s",
             "output_tokens_per_target_call",
             "target_calls_per_output_token",
             "main_target_calls_per_output_token",
             "main_target_forward_call_count",
             "raw_target_forward_call_count",
+            "tree_path_repair_event_count",
+            "tree_path_repair_repaired_count",
+            "tree_path_repair_total_ms",
             "avg_verify_batch_size",
             "server_idle_gap_ms",
             "queue_wait_total_ms",
@@ -782,6 +962,17 @@ def _summary_rows(
             "verify_retry_exhausted_count",
             "fallback_release_count",
             "fallback_released_token_count",
+            "sled_static_queue_batch_count",
+            "sled_online_queue_batch_count",
+            "sled_queue_batch_full_count",
+            "sled_queue_timeout_batch_count",
+            "sled_queue_final_flush_batch_count",
+            "sled_static_queue_padding_token_count",
+            "sled_static_queue_token_slots",
+            "sled_static_queue_max_wait_ms",
+            "sled_adaptive_confidence_plan_count",
+            "sled_adaptive_confidence_applied_count",
+            "sled_adaptive_confidence_min_threshold",
             "candidate_accept_event_count",
             "candidate_winner_count",
             "candidate_loser_count",
@@ -818,11 +1009,32 @@ def _summary_rows(
             "steady_state_prefetch_original_draft_token_count",
             "steady_state_prefetch_reused_draft_token_count",
             "steady_state_prefetch_discard_count",
+            "draft_greedy_kv_cache_event_count",
+            "draft_greedy_kv_cache_reuse_count",
+            "draft_greedy_kv_cache_reuse_rate",
+            "linear_early_mismatch_return_count",
+            "actual_group_sync_wait_total_ms",
+            "actual_group_sync_wait_max_ms",
         ):
             row[key] = metrics.get(key)
         row.update(_phase_summary_fields(run_output, method))
         row.update(_dip_sd_calibration_fields(run_output, method))
         row["effective_total_ms"] = _effective_total_ms(row)
+        if _float_or_none(row.get("mean_e2e_latency_per_request_ms")) is None:
+            row["mean_e2e_latency_per_request_ms"] = _safe_div(
+                row.get("effective_total_ms"),
+                row.get("request_count"),
+            )
+        if _float_or_none(row.get("wall_time_per_request_proxy_ms")) is None:
+            row["wall_time_per_request_proxy_ms"] = _safe_div(
+                row.get("effective_total_ms"),
+                row.get("request_count"),
+            )
+        if _float_or_none(row.get("inter_token_latency_proxy_ms")) is None:
+            row["inter_token_latency_proxy_ms"] = _safe_div(
+                row.get("effective_total_ms"),
+                row.get("output_token_count"),
+            )
         if row.get("phase_leaf_total_ms") is not None:
             row["phase_busy_over_wall_ratio"] = _safe_div(
                 row.get("phase_leaf_total_ms"),
@@ -830,6 +1042,30 @@ def _summary_rows(
             )
         rows.append(row)
     return rows
+
+
+def _flatten_correctness_evaluation(evaluation: Any) -> dict[str, Any]:
+    if not isinstance(evaluation, dict):
+        return {
+            "correctness_gate": None,
+            "correctness_gate_passed": None,
+            "legacy_matches_target_only": None,
+            "single_run_token_match_required": None,
+            "same_distribution_request_count": None,
+            "fixed_seed_reproducible_request_count": None,
+            "sampling_correction_event_count": None,
+            "decoding_modes": "",
+        }
+    return {
+        "correctness_gate": evaluation.get("correctness_gate"),
+        "correctness_gate_passed": evaluation.get("correctness_gate_passed"),
+        "legacy_matches_target_only": evaluation.get("legacy_matches_target_only"),
+        "single_run_token_match_required": evaluation.get("single_run_token_match_required"),
+        "same_distribution_request_count": evaluation.get("same_distribution_request_count"),
+        "fixed_seed_reproducible_request_count": evaluation.get("fixed_seed_reproducible_request_count"),
+        "sampling_correction_event_count": evaluation.get("sampling_correction_event_count"),
+        "decoding_modes": ";".join(str(mode) for mode in list(evaluation.get("decoding_modes") or [])),
+    }
 
 
 def _dip_sd_calibration_fields(run_output: Path, method: str) -> dict[str, Any]:
@@ -914,8 +1150,29 @@ def _summary_has_mismatch(run_output: Path) -> bool:
     if not summary_path.exists():
         return False
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    correctness = dict(summary.get("correctness_evaluation") or {})
+    if correctness:
+        return any(
+            _false_boolish(dict(evaluation or {}).get("correctness_gate_passed"))
+            for method, evaluation in correctness.items()
+            if method != "target_only"
+        )
     matches = dict(summary.get("matches_target_only") or {})
-    return any(value is False for value in matches.values())
+    return any(_false_boolish(value) for value in matches.values())
+
+
+def _true_boolish(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    return text in {"1", "true", "yes", "y"}
+
+
+def _false_boolish(value: Any) -> bool:
+    if isinstance(value, bool):
+        return not value
+    text = str(value).strip().lower()
+    return text in {"0", "false", "no", "n"}
 
 
 def _plan_row(
@@ -924,11 +1181,13 @@ def _plan_row(
     worker_count: int,
     worker_mode: str,
     worker_speed_profile: str,
-    depth: int,
+    depth: int | None,
     network_profile_name: str,
     config_path: Path,
     *,
     max_new_tokens: int | None = None,
+    tree_branch_width: int | None = None,
+    tree_max_budget: int | None = None,
     worker_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     row = {
@@ -939,6 +1198,8 @@ def _plan_row(
         "worker_speed_profile": worker_speed_profile,
         "depth": depth,
         "max_new_tokens": max_new_tokens,
+        "tree_branch_width": tree_branch_width,
+        "tree_max_budget": tree_max_budget,
         "network_profile": network_profile_name,
         "config_path": str(config_path),
         "planned": True,
@@ -953,7 +1214,7 @@ def _failure_row(
     worker_count: int,
     worker_mode: str,
     worker_speed_profile: str,
-    depth: int,
+    depth: int | None,
     max_new_tokens: int | None,
     network_profile_name: str,
     config_path: Path,
@@ -961,6 +1222,8 @@ def _failure_row(
     log_path: Path | None = None,
     returncode: int,
     worker_summary: dict[str, Any] | None = None,
+    tree_branch_width: int | None = None,
+    tree_max_budget: int | None = None,
 ) -> dict[str, Any]:
     row = {
         "run_id": run_id,
@@ -970,6 +1233,8 @@ def _failure_row(
         "worker_speed_profile": worker_speed_profile,
         "depth": depth,
         "max_new_tokens": max_new_tokens,
+        "tree_branch_width": tree_branch_width,
+        "tree_max_budget": tree_max_budget,
         "network_profile": network_profile_name,
         "config_path": str(config_path),
         "status": "failed",
@@ -1057,6 +1322,106 @@ def _write_matrix_outputs(rows: list[dict[str, Any]], output_dir: Path) -> None:
         ),
         encoding="utf-8",
     )
+    _write_dip_sd_matrix_offline_plan_table(output_dir)
+
+
+def _write_dip_sd_matrix_offline_plan_table(output_dir: Path) -> Path | None:
+    runs_dir = output_dir / "runs"
+    if not runs_dir.exists():
+        return None
+    merged_entries: dict[str, dict[str, Any]] = {}
+    source_tables: list[str] = []
+    plan_event_count = 0
+    for table_path in sorted(runs_dir.glob("*/dip_sd/dip_sd_offline_plan_table.json")):
+        try:
+            raw = json.loads(table_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        entries = raw.get("entries") if isinstance(raw, dict) else None
+        if not isinstance(entries, dict):
+            continue
+        source_tables.append(str(table_path.relative_to(output_dir)))
+        plan_event_count += int(raw.get("plan_event_count") or 0)
+        run_id = table_path.parents[1].name
+        for shape_key, entry in entries.items():
+            if not isinstance(entry, dict):
+                continue
+            candidate = dict(entry)
+            candidate["key"] = str(candidate.get("key") or shape_key)
+            candidate_sources = _offline_entry_source_runs(candidate)
+            candidate_sources.add(run_id)
+            candidate["source_run_ids"] = sorted(candidate_sources)
+            candidate["observed_round_ids"] = _sorted_ints(candidate.get("observed_round_ids"))
+            existing = merged_entries.get(str(shape_key))
+            if existing is None:
+                merged_entries[str(shape_key)] = candidate
+                continue
+            existing["observed_round_ids"] = _sorted_ints(
+                [*existing.get("observed_round_ids", []), *candidate.get("observed_round_ids", [])]
+            )
+            existing["source_run_ids"] = sorted(
+                _offline_entry_source_runs(existing) | _offline_entry_source_runs(candidate)
+            )
+            if _offline_entry_rank(candidate) > _offline_entry_rank(existing):
+                candidate["observed_round_ids"] = existing["observed_round_ids"]
+                candidate["source_run_ids"] = existing["source_run_ids"]
+                merged_entries[str(shape_key)] = candidate
+    if not merged_entries:
+        return None
+    payload = {
+        "version": 1,
+        "source": "matrix_dip_sd_scheduler_plan_events",
+        "source_matrix_dir": str(output_dir),
+        "source_table_count": len(source_tables),
+        "source_tables": source_tables,
+        "plan_event_count": plan_event_count,
+        "shape_key_count": len(merged_entries),
+        "entries": dict(sorted(merged_entries.items())),
+    }
+    path = output_dir / "matrix_dip_sd_offline_plan_table.json"
+    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
+    return path
+
+
+def _offline_entry_source_runs(entry: dict[str, Any]) -> set[str]:
+    raw = entry.get("source_run_ids")
+    if isinstance(raw, list):
+        return {str(item) for item in raw if str(item)}
+    raw_single = entry.get("source_run_id")
+    return {str(raw_single)} if raw_single else set()
+
+
+def _offline_entry_rank(entry: dict[str, Any]) -> tuple[float, float, int, int, int]:
+    paper_complete = 1 if entry.get("paper_solver_complete") else 0
+    backend = str(entry.get("solver_backend_name") or "")
+    solver_mode = str(entry.get("solver_mode") or "")
+    solver_quality = 1 if backend == "offline_plan_table" or solver_mode == "offline_table" else 0
+    try:
+        throughput = float(entry.get("estimated_throughput_tokens_per_s") or 0.0)
+    except (TypeError, ValueError):
+        throughput = 0.0
+    try:
+        pipeline_span = float(entry.get("estimated_pipeline_span_ms") or 0.0)
+    except (TypeError, ValueError):
+        pipeline_span = 0.0
+    try:
+        planned_batches = int(entry.get("solver_planned_batch_count") or 0)
+    except (TypeError, ValueError):
+        planned_batches = 0
+    return throughput, -pipeline_span, paper_complete, solver_quality, -planned_batches
+
+
+def _sorted_ints(raw: Any) -> list[int]:
+    if raw is None:
+        return []
+    values = raw if isinstance(raw, list) else [raw]
+    result: set[int] = set()
+    for value in values:
+        try:
+            result.add(int(value))
+        except (TypeError, ValueError):
+            continue
+    return sorted(result)
 
 
 def _write_matrix_plots(rows: list[dict[str, Any]], output_dir: Path, *, formats: tuple[str, ...]) -> dict[str, list[str]]:
@@ -1082,7 +1447,6 @@ def _write_matrix_plots(rows: list[dict[str, Any]], output_dir: Path, *, formats
         "matrix_runtime_by_method": _build_runtime_by_method_plot,
         "matrix_runtime_by_depth": _build_runtime_by_depth_plot,
         "matrix_speedup_vs_target_only": _build_speedup_vs_target_only_plot,
-        "matrix_speedup_vs_tree_stop_wait": _build_speedup_plot,
         "matrix_verify_batch_size": _build_verify_batch_size_plot,
         "matrix_server_idle_gap": _build_idle_gap_plot,
         "matrix_sled_wstgr": _build_wstgr_plot,
@@ -1104,6 +1468,13 @@ def _write_matrix_plots(rows: list[dict[str, Any]], output_dir: Path, *, formats
             method="sled_async",
             baseline_method="target_only",
         ),
+        "matrix_speedup_heatmap_dip_sd_vs_target": lambda plot, data: _build_speedup_heatmap_plot(
+            plot,
+            data,
+            method="dip_sd",
+            baseline_method="target_only",
+        ),
+        "matrix_bottleneck_diagnostics": _build_bottleneck_diagnostics_plot,
     }
     for name in MATRIX_COMPARISON_PLOT_NAMES:
         builder = builders[name]
@@ -1281,13 +1652,7 @@ def _build_runtime_by_depth_plot(plt: Any, rows: list[dict[str, Any]]) -> Any:
 
 
 def _build_speedup_plot(plt: Any, rows: list[dict[str, Any]]) -> Any:
-    return _build_speedup_plot_for_baseline(
-        plt,
-        rows,
-        baseline_method="tree_stop_wait",
-        ylabel="mean speedup vs tree_stop_wait",
-        title="Matrix Speedup vs tree_stop_wait",
-    )
+    return _build_speedup_vs_target_only_plot(plt, rows)
 
 
 def _build_speedup_vs_target_only_plot(plt: Any, rows: list[dict[str, Any]]) -> Any:
@@ -1473,14 +1838,14 @@ def _build_method_aggregate_plot(plt: Any, rows: list[dict[str, Any]]) -> Any:
     aggregates = [
         row
         for row in _aggregate_method_rows(rows)
-        if _float_or_none(row.get("mean_speedup_vs_tree_stop_wait")) is not None
+        if _float_or_none(row.get("mean_speedup_vs_target_only")) is not None
     ]
     if not aggregates:
         ax.text(0.5, 0.5, "No aggregate rows", ha="center", va="center")
         ax.set_axis_off()
         return fig
     methods = [str(row["method"]) for row in aggregates]
-    speedups = [_float_or_none(row.get("mean_speedup_vs_tree_stop_wait")) or 0.0 for row in aggregates]
+    speedups = [_float_or_none(row.get("mean_speedup_vs_target_only")) or 0.0 for row in aggregates]
     colors = ["#72B7B2" if value >= 1.0 else "#E45756" for value in speedups]
     bars = ax.bar(methods, speedups, color=colors)
     for bar, value in zip(bars, speedups):
@@ -1493,7 +1858,7 @@ def _build_method_aggregate_plot(plt: Any, rows: list[dict[str, Any]]) -> Any:
             fontsize=9,
         )
     ax.axhline(1.0, color="#777777", linestyle="--", linewidth=0.8)
-    ax.set_ylabel("mean speedup vs tree_stop_wait")
+    ax.set_ylabel("mean speedup vs target_only")
     ax.set_title("Method Aggregate Speedup")
     ax.grid(axis="y", alpha=0.25)
     ax.tick_params(axis="x", rotation=20)
@@ -1556,12 +1921,82 @@ def _build_phase_distribution_plot(plt: Any, rows: list[dict[str, Any]]) -> Any:
     return fig
 
 
+def _build_bottleneck_diagnostics_plot(plt: Any, rows: list[dict[str, Any]]) -> Any:
+    fig, axes = plt.subplots(1, 3, figsize=(15.5, 4.8))
+    _plot_metric_series_on_axis(
+        axes[0],
+        rows,
+        x_key="request_count",
+        y_key="queue_wait_total_ms",
+        series_key="method",
+        ylabel="mean queue_wait_total_ms",
+        title="Queue Wait",
+    )
+    _plot_metric_series_on_axis(
+        axes[1],
+        rows,
+        x_key="request_count",
+        y_key="draft_ready_wait_total_ms",
+        series_key="method",
+        ylabel="mean draft_ready_wait_total_ms",
+        title="Draft-Ready Wait",
+    )
+    reuse_rows = []
+    for row in rows:
+        reused = _float_or_none(row.get("proactive_reused_token_count")) or 0.0
+        discarded = _float_or_none(row.get("proactive_discarded_token_count")) or 0.0
+        total = reused + discarded
+        if total <= 0:
+            continue
+        reuse_rows.append({**row, "proactive_reuse_rate": reused / total})
+    _plot_metric_series_on_axis(
+        axes[2],
+        reuse_rows,
+        x_key="request_count",
+        y_key="proactive_reuse_rate",
+        series_key="method",
+        ylabel="mean reused / (reused + discarded)",
+        title="Proactive Reuse Rate",
+    )
+    fig.suptitle("Matrix Bottleneck Diagnostics", fontsize=13, fontweight="bold")
+    fig.tight_layout(rect=[0, 0, 1, 0.94])
+    return fig
+
+
+def _plot_metric_series_on_axis(
+    ax: Any,
+    rows: list[dict[str, Any]],
+    *,
+    x_key: str,
+    y_key: str,
+    series_key: str,
+    ylabel: str,
+    title: str,
+) -> None:
+    grouped = _aggregate_mean(rows, x_key=x_key, y_key=y_key, series_key=series_key)
+    if not grouped:
+        ax.text(0.5, 0.5, f"No rows for {y_key}", ha="center", va="center")
+        ax.set_axis_off()
+        return
+    for series, points in sorted(grouped.items()):
+        xs = sorted(points)
+        ys = [points[x] for x in xs]
+        ax.plot(xs, ys, marker="o", label=series)
+    ax.set_xlabel(x_key)
+    ax.set_ylabel(ylabel)
+    ax.set_title(title)
+    ax.grid(alpha=0.25)
+    ax.legend(fontsize=7)
+
+
 def _build_speedup_heatmap_plot(
     plt: Any,
     rows: list[dict[str, Any]],
     *,
     method: str,
-    baseline_method: str = "tree_stop_wait",
+    baseline_method: str = "target_only",
+    y_key: str = "draft_worker_count",
+    y_label: str = "draft_worker_count",
 ) -> Any:
     fig, ax = plt.subplots(figsize=(8, 5))
     speedup_rows = [
@@ -1574,26 +2009,29 @@ def _build_speedup_heatmap_plot(
         speedup = _float_or_none(row.get("speedup"))
         if speedup is None:
             continue
-        buckets[(int(row["request_count"]), int(row["depth"]))].append(speedup)
+        y_value = row.get(y_key)
+        if y_value is None:
+            y_value = row.get("depth")
+        buckets[(int(row["request_count"]), int(y_value))].append(speedup)
     if not buckets:
         ax.text(0.5, 0.5, f"No speedup rows for {method} vs {baseline_method}", ha="center", va="center")
         ax.set_axis_off()
         return fig
-    request_counts = sorted({request_count for request_count, _depth in buckets})
-    depths = sorted({depth for _request_count, depth in buckets})
+    request_counts = sorted({request_count for request_count, _y_value in buckets})
+    y_values = sorted({y_value for _request_count, y_value in buckets})
     matrix = []
-    for depth in depths:
+    for y_value in y_values:
         matrix.append(
             [
-                mean(buckets[(request_count, depth)]) if buckets.get((request_count, depth)) else float("nan")
+                mean(buckets[(request_count, y_value)]) if buckets.get((request_count, y_value)) else float("nan")
                 for request_count in request_counts
             ]
         )
     image = ax.imshow(matrix, aspect="auto", cmap="viridis")
     ax.set_xticks(range(len(request_counts)), [str(value) for value in request_counts])
-    ax.set_yticks(range(len(depths)), [str(value) for value in depths])
+    ax.set_yticks(range(len(y_values)), [str(value) for value in y_values])
     ax.set_xlabel("request_count")
-    ax.set_ylabel("depth")
+    ax.set_ylabel(y_label)
     ax.set_title(f"{method} Speedup vs {baseline_method}")
     fig.colorbar(image, ax=ax, label="mean speedup")
     fig.tight_layout()
@@ -1632,10 +2070,9 @@ def _comparison_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for cell, methods in sorted(by_cell.items()):
         base = _cell_base_row(cell)
         target_ms = _method_effective_total(methods, "target_only")
-        tree_ms = _method_effective_total(methods, "tree_stop_wait")
         candidates = {
             method: _method_effective_total(methods, method)
-            for method in ("tree_stop_wait", "specedge_pipeline", "dip_sd", "sled")
+            for method in SPECULATIVE_METHODS
         }
         speculative_ranked = [
             (method, total_ms)
@@ -1658,25 +2095,51 @@ def _comparison_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "run_id": next((row.get("run_id") for row in methods.values() if row.get("run_id")), None),
             **_cell_setup_metrics(methods),
             "target_only_effective_total_ms": target_ms,
-            "tree_stop_wait_effective_total_ms": tree_ms,
+            "target_only_mean_e2e_latency_per_request_ms": methods.get("target_only", {}).get(
+                "mean_e2e_latency_per_request_ms"
+            ),
+            "target_only_max_e2e_latency_per_request_ms": methods.get("target_only", {}).get(
+                "max_e2e_latency_per_request_ms"
+            ),
+            "target_only_wall_time_per_request_proxy_ms": methods.get("target_only", {}).get(
+                "wall_time_per_request_proxy_ms"
+            ),
+            "target_only_inter_token_latency_proxy_ms": methods.get("target_only", {}).get(
+                "inter_token_latency_proxy_ms"
+            ),
             "specedge_pipeline_effective_total_ms": candidates.get("specedge_pipeline"),
             "dip_sd_effective_total_ms": candidates.get("dip_sd"),
-            "sled_effective_total_ms": candidates.get("sled"),
+            "sled_async_effective_total_ms": candidates.get("sled_async"),
             "best_method": best_method,
             "best_effective_total_ms": best_ms,
             "best_speculative_method": best_speculative_method,
             "best_speculative_effective_total_ms": best_speculative_ms,
         }
-        for method in ("tree_stop_wait", "specedge_pipeline", "dip_sd", "sled"):
+        for method in SPECULATIVE_METHODS:
             row = methods.get(method, {})
             method_ms = candidates.get(method)
             comparison[f"{method}_matches_target_only"] = row.get("matches_target_only")
-            comparison[f"{method}_speedup_vs_tree_stop_wait"] = _safe_div(tree_ms, method_ms)
+            comparison[f"{method}_correctness_gate"] = row.get("correctness_gate")
+            comparison[f"{method}_correctness_gate_passed"] = row.get("correctness_gate_passed")
+            comparison[f"{method}_single_run_token_match_required"] = row.get("single_run_token_match_required")
+            comparison[f"{method}_same_distribution_request_count"] = row.get("same_distribution_request_count")
+            comparison[f"{method}_fixed_seed_reproducible_request_count"] = row.get(
+                "fixed_seed_reproducible_request_count"
+            )
             comparison[f"{method}_speedup_vs_target_only"] = _safe_div(target_ms, method_ms)
+            comparison[f"{method}_mean_e2e_latency_per_request_ms"] = row.get(
+                "mean_e2e_latency_per_request_ms"
+            )
+            comparison[f"{method}_max_e2e_latency_per_request_ms"] = row.get("max_e2e_latency_per_request_ms")
+            comparison[f"{method}_wall_time_per_request_proxy_ms"] = row.get("wall_time_per_request_proxy_ms")
+            comparison[f"{method}_inter_token_latency_proxy_ms"] = row.get("inter_token_latency_proxy_ms")
             comparison[f"{method}_server_idle_gap_ms"] = row.get("server_idle_gap_ms")
             comparison[f"{method}_avg_verify_batch_size"] = row.get("avg_verify_batch_size")
             comparison[f"{method}_main_target_forward_call_count"] = row.get("main_target_forward_call_count")
             comparison[f"{method}_raw_target_forward_call_count"] = row.get("raw_target_forward_call_count")
+            comparison[f"{method}_tree_path_repair_event_count"] = row.get("tree_path_repair_event_count")
+            comparison[f"{method}_tree_path_repair_repaired_count"] = row.get("tree_path_repair_repaired_count")
+            comparison[f"{method}_tree_path_repair_total_ms"] = row.get("tree_path_repair_total_ms")
             comparison[f"{method}_overlap_ratio"] = row.get("overlap_ratio")
             comparison[f"{method}_proactive_reused_token_count"] = row.get("proactive_reused_token_count")
             comparison[f"{method}_candidate_winner_count"] = row.get("candidate_winner_count")
@@ -1689,7 +2152,6 @@ def _comparison_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             comparison[f"{method}_reproduction_not_original_count"] = row.get(
                 "reproduction_not_original_count"
             )
-        comparison["best_speedup_vs_tree_stop_wait"] = _safe_div(tree_ms, best_ms)
         comparison["best_speedup_vs_target_only"] = _safe_div(target_ms, best_ms)
         comparison["best_speculative_speedup_vs_target_only"] = _safe_div(target_ms, best_speculative_ms)
         comparisons.append(comparison)
@@ -1697,14 +2159,12 @@ def _comparison_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _comparison_method_key(method: str) -> str:
-    if method == "sled_async":
-        return "sled"
     return str(method)
 
 
 def _aggregate_method_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     by_method: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    speedups = _speedup_rows(rows, baseline_method="tree_stop_wait")
+    speedups = _speedup_rows(rows, baseline_method="target_only")
     speedups_by_method: dict[str, list[float]] = defaultdict(list)
     for row in speedups:
         speedup = _float_or_none(row.get("speedup"))
@@ -1724,20 +2184,66 @@ def _aggregate_method_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         total_values = [_effective_total_ms(row) for row in method_rows]
         total_values = [value for value in total_values if value is not None]
         match_values = [row.get("matches_target_only") for row in method_rows if row.get("method") != "target_only"]
+        correctness_values = [
+            row.get("correctness_gate_passed")
+            for row in method_rows
+            if row.get("method") != "target_only"
+        ]
         aggregates.append(
             {
                 "method": method,
                 "matrix_row_count": len(method_rows),
                 "mean_effective_total_ms": mean(total_values) if total_values else None,
-                "mean_speedup_vs_tree_stop_wait": (
+                "mean_e2e_latency_per_request_ms": _mean_metric(
+                    method_rows,
+                    "mean_e2e_latency_per_request_ms",
+                ),
+                "mean_max_e2e_latency_per_request_ms": _mean_metric(
+                    method_rows,
+                    "max_e2e_latency_per_request_ms",
+                ),
+                "mean_wall_time_per_request_proxy_ms": _mean_metric(
+                    method_rows,
+                    "wall_time_per_request_proxy_ms",
+                ),
+                "mean_inter_token_latency_proxy_ms": _mean_metric(
+                    method_rows,
+                    "inter_token_latency_proxy_ms",
+                ),
+                "mean_speedup_vs_target_only": (
                     mean(speedups_by_method[method]) if speedups_by_method.get(method) else None
                 ),
                 "winning_cell_count": win_counts.get(method, 0),
                 "match_count": sum(1 for value in match_values if value is True),
                 "mismatch_count": sum(1 for value in match_values if value is False),
+                "correctness_pass_count": sum(1 for value in correctness_values if _true_boolish(value)),
+                "correctness_fail_count": sum(1 for value in correctness_values if _false_boolish(value)),
                 "mean_server_idle_gap_ms": _mean_metric(method_rows, "server_idle_gap_ms"),
+                "mean_tree_path_repair_event_count": _mean_metric(method_rows, "tree_path_repair_event_count"),
+                "mean_tree_path_repair_repaired_count": _mean_metric(method_rows, "tree_path_repair_repaired_count"),
+                "mean_tree_path_repair_total_ms": _mean_metric(method_rows, "tree_path_repair_total_ms"),
                 "mean_avg_verify_batch_size": _mean_metric(method_rows, "avg_verify_batch_size"),
                 "mean_overlap_ratio": _mean_metric(method_rows, "overlap_ratio"),
+                "mean_sled_static_queue_batch_count": _mean_metric(
+                    method_rows,
+                    "sled_static_queue_batch_count",
+                ),
+                "mean_sled_online_queue_batch_count": _mean_metric(
+                    method_rows,
+                    "sled_online_queue_batch_count",
+                ),
+                "mean_sled_queue_batch_full_count": _mean_metric(
+                    method_rows,
+                    "sled_queue_batch_full_count",
+                ),
+                "mean_sled_queue_timeout_batch_count": _mean_metric(
+                    method_rows,
+                    "sled_queue_timeout_batch_count",
+                ),
+                "mean_sled_static_queue_max_wait_ms": _mean_metric(
+                    method_rows,
+                    "sled_static_queue_max_wait_ms",
+                ),
                 "reproduction_execution_modes": _mode_counts_text(method_rows, "reproduction_execution_mode"),
                 "reproduction_complete_count": sum(
                     1
@@ -1896,7 +2402,7 @@ def _matrix_report_text(
         "",
         "## Method Aggregate",
         "",
-        "| method | wins | match | mismatch | mean_total_ms | setup_ms | speedup_vs_tree | avg_batch | idle_ms | overlap |",
+        "| method | wins | match | mismatch | mean_total_ms | setup_ms | speedup_vs_target | avg_batch | idle_ms | overlap |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for row in sorted(aggregate_rows, key=lambda item: int(item.get("winning_cell_count") or 0), reverse=True):
@@ -1908,7 +2414,7 @@ def _matrix_report_text(
                 mismatch=row.get("mismatch_count"),
                 total=_fmt(row.get("mean_effective_total_ms")),
                 setup=_fmt(row.get("mean_setup_total_ms")),
-                speedup=_fmt(row.get("mean_speedup_vs_tree_stop_wait")),
+                speedup=_fmt(row.get("mean_speedup_vs_target_only")),
                 batch=_fmt(row.get("mean_avg_verify_batch_size")),
                 idle=_fmt(row.get("mean_server_idle_gap_ms")),
                 overlap=_fmt(row.get("mean_overlap_ratio")),
@@ -1965,36 +2471,6 @@ def _matrix_report_text(
                     other=_fmt_percent(row.get("mean_phase_other_pct_of_leaf")),
                 )
             )
-    depth_effect_rows = _depth_effect_rows(comparison_rows)
-    if depth_effect_rows:
-        lines.extend(
-            [
-                "",
-                "## Depth Effect",
-                "",
-                "| run_id | requests | workers | depth | target_ms | tree_ms | specedge_ms | dip_sd_ms | sled_ms | specedge_speedup | specedge_idle_ms | tree_idle_ms |",
-                "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
-            ]
-        )
-        for row in depth_effect_rows[:30]:
-            lines.append(
-                "| {run_id} | {requests} | {workers} | {depth} | {target} | {tree} | {specedge} | {dip} | {sled} | {speedup} | {specedge_idle} | {tree_idle} |".format(
-                    run_id=row.get("run_id"),
-                    requests=row.get("request_count"),
-                    workers=row.get("draft_worker_count"),
-                    depth=row.get("depth"),
-                    target=_fmt(row.get("target_only_effective_total_ms")),
-                    tree=_fmt(row.get("tree_stop_wait_effective_total_ms")),
-                    specedge=_fmt(row.get("specedge_pipeline_effective_total_ms")),
-                    dip=_fmt(row.get("dip_sd_effective_total_ms")),
-                    sled=_fmt(row.get("sled_effective_total_ms")),
-                    speedup=_fmt(row.get("specedge_pipeline_speedup_vs_tree_stop_wait")),
-                    specedge_idle=_fmt(row.get("specedge_pipeline_server_idle_gap_ms")),
-                    tree_idle=_fmt(row.get("tree_stop_wait_server_idle_gap_ms")),
-                )
-            )
-        if len(depth_effect_rows) > 30:
-            lines.append(f"| ... |  |  | {len(depth_effect_rows) - 30} more rows |  |  |  |  |  |  |  |  |")
     lines.extend(["", "## Speculative Winner Counts", ""])
     for title, key in (
         ("overall", None),
@@ -2010,10 +2486,10 @@ def _matrix_report_text(
 
     lines.extend(["", "## Top Speedup Cells", ""])
     speedup_section_found = False
-    for baseline_method in ("target_only", "tree_stop_wait"):
+    for baseline_method in ("target_only",):
         baseline_lines = [f"### vs {baseline_method}", ""]
         baseline_found = False
-        for method in ("specedge_pipeline", "dip_sd", "sled"):
+        for method in SPECULATIVE_METHODS:
             top_rows = _top_speedup_cells(
                 comparison_rows,
                 method=method,
@@ -2055,13 +2531,21 @@ def _matrix_report_text(
         for row in rows
         if row.get("method")
         and row.get("method") != "target_only"
-        and row.get("matches_target_only") is False
+        and _false_boolish(row.get("correctness_gate_passed"))
+    ]
+    legacy_bad_rows = [
+        row
+        for row in rows
+        if row.get("method")
+        and row.get("method") != "target_only"
+        and _false_boolish(row.get("matches_target_only"))
     ]
     lines.extend(
         [
             "## Correctness",
             "",
-            f"- target mismatches: {len(bad_rows)}",
+            f"- correctness gate failures: {len(bad_rows)}",
+            f"- legacy target-token mismatches: {len(legacy_bad_rows)}",
             "",
         ]
     )
@@ -2365,11 +2849,207 @@ def _depth_values(value: str) -> list[int | None]:
         raw = part.strip()
         if not raw:
             continue
-        if raw.lower() in {"locked", "base", "config"}:
-            depths.append(None)
-        else:
-            depths.append(int(raw))
+        depths.append(_parse_depth_value(raw))
     return depths or [None]
+
+
+def _optional_int_values(value: str) -> list[int | None]:
+    values: list[int | None] = []
+    for part in str(value).split(","):
+        raw = part.strip()
+        if not raw:
+            continue
+        if raw.lower() in {"locked", "base", "config"}:
+            values.append(None)
+        else:
+            values.append(int(raw))
+    return values or [None]
+
+
+def _depth_max_network_values(args: argparse.Namespace) -> list[tuple[int | None, int | None, str]]:
+    max_new_values = _max_new_token_counts(args)
+    raw_pairs = getattr(args, "network_depth_pairs", None)
+    if raw_pairs:
+        return [
+            (depth, max_new_tokens, network_profile_name)
+            for network_profile_name, depth in _network_depth_pairs(str(raw_pairs))
+            for max_new_tokens in max_new_values
+        ]
+    return [
+        (depth, max_new_tokens, network_profile_name)
+        for depth in _depth_values(args.depths)
+        for max_new_tokens in max_new_values
+        for network_profile_name in _str_list(args.network_profiles)
+    ]
+
+
+def _sled_queue_overrides(args: argparse.Namespace) -> dict[str, Any]:
+    overrides: dict[str, Any] = {}
+    if getattr(args, "sled_online_queue", False):
+        overrides["online_enabled"] = True
+    for arg_name, key in (
+        ("sled_online_queue_min_request_count", "online_min_request_count"),
+        ("sled_online_queue_min_worker_count", "online_min_worker_count"),
+        ("sled_online_queue_max_worker_count", "online_max_worker_count"),
+        ("sled_online_queue_batch_size", "online_batch_size"),
+        ("sled_online_queue_max_wait_ms", "online_max_wait_ms"),
+        ("sled_static_queue_max_wait_ms", "static_max_wait_ms"),
+        ("sled_confidence_threshold", "confidence_threshold"),
+        ("sled_max_speculation_tokens", "max_speculation_tokens"),
+        ("sled_adaptive_max_speculation_tokens", "adaptive_max_speculation_tokens"),
+    ):
+        value = getattr(args, arg_name, None)
+        if value is not None:
+            overrides[key] = value
+    return overrides
+
+
+def _apply_sled_queue_overrides(config: dict[str, Any], overrides: dict[str, Any]) -> None:
+    if not overrides:
+        return
+    sled = config.setdefault("sled", {})
+    static_queue = sled.setdefault("static_queue", {})
+    online_queue = sled.setdefault("online_queue", {})
+    if overrides.get("online_enabled"):
+        static_queue["enabled"] = True
+        online_queue["enabled"] = True
+    if "online_min_request_count" in overrides:
+        online_queue["min_request_count"] = int(overrides["online_min_request_count"])
+    if "online_min_worker_count" in overrides:
+        online_queue["min_worker_count"] = int(overrides["online_min_worker_count"])
+    if "online_max_worker_count" in overrides:
+        online_queue["max_worker_count"] = int(overrides["online_max_worker_count"])
+    if "online_batch_size" in overrides:
+        online_queue["batch_size"] = int(overrides["online_batch_size"])
+    if "online_max_wait_ms" in overrides:
+        online_queue["max_wait_ms"] = float(overrides["online_max_wait_ms"])
+    if "static_max_wait_ms" in overrides:
+        static_queue["max_wait_ms"] = float(overrides["static_max_wait_ms"])
+    if "confidence_threshold" in overrides:
+        threshold = float(overrides["confidence_threshold"])
+        if not 0.0 <= threshold <= 1.0:
+            raise ValueError("SLED confidence threshold must be in [0, 1].")
+        sled["confidence_threshold"] = threshold
+        adaptive = sled.setdefault("adaptive_confidence_threshold", {})
+        adaptive["threshold"] = threshold
+    if "max_speculation_tokens" in overrides:
+        max_tokens = int(overrides["max_speculation_tokens"])
+        if max_tokens < 1:
+            raise ValueError("SLED max speculation tokens must be >= 1.")
+        sled["max_speculation_tokens"] = max_tokens
+        if "adaptive_max_speculation_tokens" not in overrides:
+            adaptive = sled.setdefault("adaptive_max_speculation", {})
+            adaptive["tokens"] = max_tokens
+    if "adaptive_max_speculation_tokens" in overrides:
+        adaptive_tokens = int(overrides["adaptive_max_speculation_tokens"])
+        if adaptive_tokens < 1:
+            raise ValueError("SLED adaptive max speculation tokens must be >= 1.")
+        adaptive = sled.setdefault("adaptive_max_speculation", {})
+        adaptive["tokens"] = adaptive_tokens
+
+
+def _dip_sd_overrides(args: argparse.Namespace) -> dict[str, Any]:
+    overrides: dict[str, Any] = {}
+    if getattr(args, "dip_sd_paper_settings", False):
+        overrides.update(
+            {
+                "solver": "paper_milp",
+                "online_solver": True,
+                "min_batch_count": 1,
+                "max_batch_count": 0,
+                "initial_draft_length": 7,
+                "max_draft_length": 15,
+                "min_draft_length": 1,
+                "alpha": 0.78,
+                "comm_latency_ms": 3.0,
+                "clear_offline_plan_table": True,
+            }
+        )
+    if getattr(args, "dip_sd_online_solver", False):
+        overrides["online_solver"] = True
+    if getattr(args, "dip_sd_clear_offline_plan_table", False):
+        overrides["clear_offline_plan_table"] = True
+    for arg_name, key in (
+        ("dip_sd_solver", "solver"),
+        ("dip_sd_max_draft_length", "max_draft_length"),
+        ("dip_sd_initial_draft_length", "initial_draft_length"),
+        ("dip_sd_min_draft_length", "min_draft_length"),
+        ("dip_sd_min_batch_count", "min_batch_count"),
+        ("dip_sd_max_batch_count", "max_batch_count"),
+        ("dip_sd_alpha", "alpha"),
+        ("dip_sd_comm_latency_ms", "comm_latency_ms"),
+        ("dip_sd_offline_plan_table_file", "offline_plan_table_file"),
+    ):
+        value = getattr(args, arg_name, None)
+        if value is not None:
+            overrides[key] = value
+    return overrides
+
+
+def _apply_dip_sd_overrides(config: dict[str, Any], overrides: dict[str, Any]) -> None:
+    if not overrides:
+        return
+    dip_sd = config.setdefault("dip_sd", {})
+    if overrides.get("clear_offline_plan_table"):
+        for key in (
+            "offline_plan_table",
+            "offline_plan_table_file",
+            "offline_plan_table_path",
+            "offline_plan_table_files",
+            "offline_plan_table_paths",
+        ):
+            dip_sd.pop(key, None)
+    if overrides.get("online_solver"):
+        dip_sd["no_online_solver"] = False
+        dip_sd["offline_plan_table_prefer"] = False
+        dip_sd["no_online_solver_fallback"] = "error"
+    for key in (
+        "solver",
+        "offline_plan_table_file",
+    ):
+        if key in overrides:
+            dip_sd[key] = str(overrides[key])
+    for key in (
+        "max_draft_length",
+        "initial_draft_length",
+        "min_draft_length",
+        "min_batch_count",
+        "max_batch_count",
+    ):
+        if key in overrides:
+            dip_sd[key] = int(overrides[key])
+    for key in ("alpha", "comm_latency_ms"):
+        if key in overrides:
+            dip_sd[key] = float(overrides[key])
+
+
+def _network_depth_pairs(value: str) -> list[tuple[str, int | None]]:
+    pairs: list[tuple[str, int | None]] = []
+    for part in str(value).split(","):
+        raw = part.strip()
+        if not raw:
+            continue
+        match = re.fullmatch(r"([^:=\s]+)\s*[:=]\s*([^:=\s]+)", raw)
+        if not match:
+            raise ValueError(
+                f"Invalid network/depth pair: {raw!r}. Expected forms like rtt15:7 or observe:locked."
+            )
+        profile_name = match.group(1)
+        if profile_name not in NETWORK_PROFILES:
+            raise ValueError(
+                f"Unknown network profile in --network-depth-pairs: {profile_name!r}. "
+                f"Supported: {', '.join(NETWORK_PROFILES)}"
+            )
+        pairs.append((profile_name, _parse_depth_value(match.group(2))))
+    if not pairs:
+        raise ValueError("--network-depth-pairs did not contain any pairs.")
+    return pairs
+
+
+def _parse_depth_value(raw: str) -> int | None:
+    if str(raw).strip().lower() in {"locked", "base", "config"}:
+        return None
+    return int(str(raw).strip())
 
 
 def _max_new_token_counts(args: argparse.Namespace) -> list[int | None]:
@@ -2389,6 +3069,15 @@ def _configured_depth(config: dict[str, Any], *, requested_depth: int | None) ->
     pipeline_depth = _nested(config, "pipeline", "proactive_depth")
     if pipeline_depth is not None:
         return int(pipeline_depth)
+    return None
+
+
+def _configured_tree_value(config: dict[str, Any], key: str, *, requested_value: int | None) -> int | None:
+    if requested_value is not None:
+        return int(requested_value)
+    tree_value = _nested(config, "tree", key)
+    if tree_value is not None:
+        return int(tree_value)
     return None
 
 
@@ -2415,6 +3104,18 @@ def _request_draft_pairs(value: str) -> list[tuple[int, int]]:
 
 def _str_list(value: str) -> list[str]:
     return [part.strip() for part in value.split(",") if part.strip()]
+
+
+def _validate_public_methods(methods: list[str]) -> None:
+    unsupported = sorted(set(methods) - set(FOUR_METHODS))
+    if unsupported:
+        raise ValueError(
+            "Unsupported public method(s): "
+            + ", ".join(unsupported)
+            + ". This matrix runner only supports the public method surface: "
+            + ", ".join(FOUR_METHODS)
+            + "."
+        )
 
 
 def _optional_str_list(value: str | None) -> list[str] | None:

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-"""Tune SpecEdge, SLED, and DiP-SD before a fair comparison run.
+"""Tune SpecEdge, SLED, and DiP-SD before a four-method comparison run.
 
 This runner expands method-specific tuning grids into ordinary
 ``3090_specedge_smoke.py`` configs.  It keeps the fairness envelope fixed
@@ -34,10 +34,10 @@ TUNED_METHODS = ("specedge_pipeline", "sled_async", "dip_sd")
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Run per-method tuning before SpecEdge/SLED/DiP-SD comparison."
+        description="Run per-method tuning before target-only/SpecEdge/SLED/DIP-SD comparison."
     )
     parser.add_argument("--base-config", default="configs/four_method_compare_1xa100.yaml")
-    parser.add_argument("--output-dir", default="experiments/three_method_tuning/latest")
+    parser.add_argument("--output-dir", default="experiments/four_method_tuning/latest")
     parser.add_argument("--methods", default="specedge_pipeline,sled_async,dip_sd")
     parser.add_argument("--request-count", type=int, default=8)
     parser.add_argument("--tuning-prompts-file", default=None)
@@ -57,7 +57,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--specedge-depths", default="4,8")
     parser.add_argument("--specedge-branch-widths", default="4,8")
     parser.add_argument("--specedge-max-budgets", default="20")
-    parser.add_argument("--specedge-proactive-depths", default="4,8")
+    parser.add_argument("--specedge-proactive-depths", default="3")
     parser.add_argument("--specedge-official", default="true")
 
     parser.add_argument("--sled-max-speculation-tokens", default="4,8")
@@ -368,6 +368,8 @@ def _planned_row(candidate: dict[str, Any]) -> dict[str, Any]:
         "method": candidate["method"],
         "status": "planned",
         "matches_target_only": "",
+        "correctness_gate_passed": "",
+        "correctness_gate": "",
         "effective_total_ms": "",
         "wstgr_tokens_per_s": "",
         "speedup_vs_target_only": "",
@@ -385,12 +387,15 @@ def _summary_row(candidate: dict[str, Any], *, summary_path: Path, status: str) 
     effective_total = _effective_total_ms(efficiency)
     target_total = _effective_total_ms(target_efficiency)
     matches_target = (payload.get("matches_target_only") or {}).get(method)
+    correctness = dict((payload.get("correctness_evaluation") or {}).get(method) or {})
     speedup = target_total / effective_total if target_total and effective_total else None
     row = _planned_row(candidate)
     row.update(
         {
             "status": status,
             "matches_target_only": matches_target,
+            "correctness_gate_passed": correctness.get("correctness_gate_passed", matches_target),
+            "correctness_gate": correctness.get("correctness_gate", "strict_token_match"),
             "effective_total_ms": _round_or_blank(effective_total),
             "wstgr_tokens_per_s": _round_or_blank(efficiency.get("wstgr_tokens_per_s")),
             "speedup_vs_target_only": _round_or_blank(speedup),
@@ -420,7 +425,7 @@ def _write_outputs(
     )
     locked_config = _locked_config(base_config, best_rows, prompt_split=prompt_split)
     if locked_config is not None:
-        locked_path = output_dir / "locked_three_method_compare.yaml"
+        locked_path = output_dir / "locked_four_method_compare.yaml"
         locked_path.write_text(
             yaml.safe_dump(locked_config, sort_keys=False, allow_unicode=True),
             encoding="utf-8",
@@ -440,7 +445,7 @@ def _best_rows(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     for row in rows:
         if row.get("status") != "completed":
             continue
-        if row.get("matches_target_only") is not True:
+        if not _row_correctness_passed(row):
             continue
         effective = _optional_float(row.get("effective_total_ms"))
         if effective is None or effective <= 0:
@@ -451,6 +456,19 @@ def _best_rows(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
         if incumbent is None or incumbent_effective is None or effective < incumbent_effective:
             best[method] = dict(row)
     return best
+
+
+def _row_correctness_passed(row: dict[str, Any]) -> bool:
+    gate = row.get("correctness_gate_passed")
+    if gate is not None and str(gate).strip() != "":
+        return _truthy(gate)
+    return _truthy(row.get("matches_target_only"))
+
+
+def _truthy(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in {"1", "true", "yes", "y"}
 
 
 def _locked_config(
@@ -466,9 +484,9 @@ def _locked_config(
         return None
     config = deepcopy(base_config)
     config.setdefault("run", {})
-    config["run"]["id"] = "three_method_locked_compare"
+    config["run"]["id"] = "four_method_locked_compare"
     config["run"]["methods"] = ["target_only", "specedge_pipeline", "sled_async", "dip_sd"]
-    config["run"]["output_dir"] = "experiments/three_method_locked_compare/latest"
+    config["run"]["output_dir"] = "experiments/four_method_locked_compare/latest"
     config.setdefault("data", {})
     config["data"]["sample_prompts"] = str(heldout_prompts_file)
     config["data"]["sample_count"] = int(prompt_split["heldout_request_count"])
@@ -494,9 +512,9 @@ def _restore_params(params: dict[str, Any]) -> dict[str, Any]:
 
 
 def _next_commands_text(output_dir: Path, *, locked_config_written: bool, prompt_split: dict[str, Any]) -> str:
-    locked_path = output_dir / "locked_three_method_compare.yaml"
+    locked_path = output_dir / "locked_four_method_compare.yaml"
     text = [
-        "# Three-Method Tuning Next Commands",
+        "# Four-Method Tuning Next Commands",
         "",
         "## Prompt Split",
         "",
@@ -523,7 +541,7 @@ def _next_commands_text(output_dir: Path, *, locked_config_written: bool, prompt
                 "PYTHONPATH=src /home/chajiahao/miniconda3/envs/edge-specdec/bin/python \\",
                 "  scripts/run_experiment_matrix.py \\",
                 f"  --base-config {locked_path} \\",
-                "  --output-dir experiments/three_method_locked_matrix/latest \\",
+                "  --output-dir experiments/four_method_locked_matrix/latest \\",
                 "  --methods target_only,specedge_pipeline,sled_async,dip_sd \\",
                 "  --request-counts 1,2,4,8,16 \\",
                 "  --draft-worker-counts 1,2,4,8 \\",

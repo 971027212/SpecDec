@@ -6,6 +6,7 @@ from __future__ import annotations
 tree verifier 的事实转换成 session 可写回的 token；不调用 verifier、不写 session。
 """
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -78,6 +79,16 @@ class SpecEdgeTreeCandidateStrategy(CandidateStrategy):
         metadata["tree_node_count"] = len(generation.tree.nodes)
         metadata["tree_max_depth"] = max((node.depth for node in generation.tree.nodes), default=0)
         metadata["force_root_guard"] = _config_bool(context, "force_root_guard", False)
+        metadata["guard_tree_root_mismatch"] = _config_bool(context, "guard_tree_root_mismatch", False)
+        metadata["root_guard_substitute_only"] = _config_bool(context, "root_guard_substitute_only", False)
+        metadata["force_tree_choice_guard"] = _config_bool(context, "force_tree_choice_guard", False)
+        metadata["repair_tree_path_choices"] = _config_bool(context, "repair_tree_path_choices", False)
+        metadata["repair_tree_branch_choices"] = _config_bool(context, "repair_tree_branch_choices", False)
+        metadata["repair_tree_mismatch_choices"] = _config_bool(context, "repair_tree_mismatch_choices", False)
+        metadata["repair_tree_single_child_choices"] = _config_bool(context, "repair_tree_single_child_choices", False)
+        metadata["repair_tree_leaf_bonus_choices"] = _config_bool(context, "repair_tree_leaf_bonus_choices", False)
+        metadata["repair_tree_path_include_root"] = _config_bool(context, "repair_tree_path_include_root", False)
+        _apply_tree_verify_mode(metadata, context)
         runner_id = str(metadata.get("runner_id") or "draft")
         proposal_id = f"{self.proposal_prefix}:{session.request_id}:{session.step_idx}:{runner_id}"
 
@@ -168,6 +179,7 @@ class SpecEdgeOfficialCandidateStrategy(CandidateStrategy):
                     pending_jobs.append((job_index, job))
             else:
                 pending_jobs.append((job_index, job))
+        grow_tasks: list[Any] = []
         for group in _official_draft_job_groups(grow_jobs, draft_runners):
             group_requests: list[dict[str, Any]] = []
             for _job_index, job in group:
@@ -210,12 +222,20 @@ class SpecEdgeOfficialCandidateStrategy(CandidateStrategy):
                     }
                 )
 
-            runner = draft_runners[group[0][1].worker_id]
-            grower = getattr(runner, "grow_official_tree_batch")
-            generations = grower(group_requests)
-            if len(generations) != len(group):
-                raise ValueError("Official SpecEdge state grow returned a different batch size.")
+            def run_grow_group(
+                group: list[tuple[int, Any]] = group,
+                group_requests: list[dict[str, Any]] = group_requests,
+            ) -> tuple[list[tuple[int, Any]], list[dict[str, Any]], list[TreeDraftGeneration]]:
+                runner = draft_runners[group[0][1].worker_id]
+                grower = getattr(runner, "grow_official_tree_batch")
+                generations = grower(group_requests)
+                if len(generations) != len(group):
+                    raise ValueError("Official SpecEdge state grow returned a different batch size.")
+                return group, group_requests, generations
 
+            grow_tasks.append(run_grow_group)
+
+        for group, group_requests, generations in _run_official_group_tasks(grow_tasks, context=context):
             for generation, (job_index, job), request_spec in zip(generations, group, group_requests):
                 session = sessions_by_id[job.request_id]
                 metadata = _official_generation_metadata(
@@ -245,6 +265,7 @@ class SpecEdgeOfficialCandidateStrategy(CandidateStrategy):
                     allow_bonus=bool(metadata["allow_bonus"]),
                     metadata=metadata,
                 )
+        pending_tasks: list[Any] = []
         for group in _official_draft_job_groups(pending_jobs, draft_runners):
             group_requests: list[dict[str, Any]] = []
             for _job_index, job in group:
@@ -287,19 +308,27 @@ class SpecEdgeOfficialCandidateStrategy(CandidateStrategy):
                     }
                 )
 
-            runner = draft_runners[group[0][1].worker_id]
-            batch_generator = getattr(runner, "generate_tree_batch", None)
-            if callable(batch_generator):
-                generations = batch_generator(group_requests)
-            else:
-                generations = []
-                for request, (_job_index, job) in zip(group_requests, group):
-                    fallback_request = dict(request)
-                    fallback_request.pop("runner_id", None)
-                    generations.append(draft_runners[job.worker_id].generate_tree(**fallback_request))
-            if len(generations) != len(group):
-                raise ValueError("Official SpecEdge batch draft returned a different batch size.")
+            def run_pending_group(
+                group: list[tuple[int, Any]] = group,
+                group_requests: list[dict[str, Any]] = group_requests,
+            ) -> tuple[list[tuple[int, Any]], list[dict[str, Any]], list[TreeDraftGeneration]]:
+                runner = draft_runners[group[0][1].worker_id]
+                batch_generator = getattr(runner, "generate_tree_batch", None)
+                if callable(batch_generator):
+                    generations = batch_generator(group_requests)
+                else:
+                    generations = []
+                    for request, (_job_index, job) in zip(group_requests, group):
+                        fallback_request = dict(request)
+                        fallback_request.pop("runner_id", None)
+                        generations.append(draft_runners[job.worker_id].generate_tree(**fallback_request))
+                if len(generations) != len(group):
+                    raise ValueError("Official SpecEdge batch draft returned a different batch size.")
+                return group, group_requests, generations
 
+            pending_tasks.append(run_pending_group)
+
+        for group, group_requests, generations in _run_official_group_tasks(pending_tasks, context=context):
             for generation, (job_index, job), request_spec in zip(generations, group, group_requests):
                 session = sessions_by_id[job.request_id]
                 metadata = _official_generation_metadata(
@@ -347,6 +376,11 @@ class SpecEdgeProactiveDraftPolicy(ProactiveDraftPolicy):
         context: RuntimeContext,
     ) -> CandidateProposal | None:
         """沿初始 tree 中累计 logprob 最高的 leaf path 继续扩展。"""
+        if not _config_bool(context, "proactive_enabled", True):
+            return None
+        configured_max_depth = _config_int(context, "proactive_max_depth", self.default_max_depth)
+        if configured_max_depth <= 0:
+            return None
         if proposal.shape != "tree" or proposal.tree is None:
             return None
         prefix_ids = [int(token_id) for token_id in proposal.metadata.get("prefix_ids", [])]
@@ -359,7 +393,7 @@ class SpecEdgeProactiveDraftPolicy(ProactiveDraftPolicy):
             return None
 
         max_depth = min(
-            _config_int(context, "proactive_max_depth", self.default_max_depth),
+            configured_max_depth,
             remaining_tokens,
         )
         max_branches = _config_int(context, "proactive_branch_width", self.default_max_branch_width)
@@ -388,8 +422,26 @@ class SpecEdgeProactiveDraftPolicy(ProactiveDraftPolicy):
                 "tree_max_depth": max((node.depth for node in generation.tree.nodes), default=0),
                 "proactive_base_tokens": list(expansion_path),
                 "force_root_guard": _config_bool(context, "proactive_force_root_guard", True),
+                "guard_tree_root_mismatch": _config_bool(context, "guard_tree_root_mismatch", False),
+                "root_guard_substitute_only": _config_bool(context, "root_guard_substitute_only", False),
+                "force_tree_choice_guard": _config_bool(
+                    context,
+                    "proactive_force_tree_choice_guard",
+                    _config_bool(context, "force_tree_choice_guard", False),
+                ),
+                "repair_tree_path_choices": _config_bool(context, "repair_tree_path_choices", False),
+                "repair_tree_branch_choices": _config_bool(context, "repair_tree_branch_choices", False),
+                "repair_tree_mismatch_choices": _config_bool(context, "repair_tree_mismatch_choices", False),
+                "repair_tree_single_child_choices": _config_bool(
+                    context,
+                    "repair_tree_single_child_choices",
+                    False,
+                ),
+                "repair_tree_leaf_bonus_choices": _config_bool(context, "repair_tree_leaf_bonus_choices", False),
+                "repair_tree_path_include_root": _config_bool(context, "repair_tree_path_include_root", False),
             }
         )
+        _apply_tree_verify_mode(metadata, context)
         return CandidateProposal(
             proposal_id=proposal_id,
             request_id=session.request_id,
@@ -423,6 +475,11 @@ class SpecEdgeOfficialProactiveDraftPolicy(ProactiveDraftPolicy):
         draft_runner: Any,
         context: RuntimeContext,
     ) -> CandidateProposal | None:
+        if not _config_bool(context, "proactive_enabled", True):
+            return None
+        configured_max_depth = _config_int(context, "proactive_max_depth", self.default_max_depth)
+        if configured_max_depth <= 0:
+            return None
         if not bool(proposal.metadata.get("official_specedge_state", False)):
             return None
         slot = self.state.slot(proposal.request_id)
@@ -439,7 +496,7 @@ class SpecEdgeOfficialProactiveDraftPolicy(ProactiveDraftPolicy):
             proposal=proposal,
             draft_runner=draft_runner,
             context=context,
-            max_depth=_config_int(context, "proactive_max_depth", self.default_max_depth),
+            max_depth=configured_max_depth,
             max_branches=max_branches,
             max_nodes=max_nodes,
             max_leaf_beams=max_leaf_beams,
@@ -474,7 +531,7 @@ class SpecEdgeOfficialProactiveDraftPolicy(ProactiveDraftPolicy):
         parent_node, root_token_id, root_logprob, leaf_path = candidate
         prospective_new_tokens = (len(slot.prefix_ids) + len(leaf_path) + 1) - len(session.prompt_ids)
         subtree_depth = min(
-            _config_int(context, "proactive_max_depth", self.default_max_depth),
+            configured_max_depth,
             max(0, int(session.max_new_tokens) - int(prospective_new_tokens)),
         )
         proactive_prefix = [*slot.prefix_ids, *leaf_path, int(root_token_id)]
@@ -523,7 +580,20 @@ class SpecEdgeOfficialProactiveDraftPolicy(ProactiveDraftPolicy):
             "official_proactive_prefix": list(proactive_prefix),
             "tree_node_count": len(slot.nodes),
             "tree_snapshot": slot.to_candidate_tree().to_dict(),
+            "force_tree_choice_guard": _config_bool(
+                context,
+                "proactive_force_tree_choice_guard",
+                _config_bool(context, "force_tree_choice_guard", False),
+            ),
+            "root_guard_substitute_only": _config_bool(context, "root_guard_substitute_only", False),
+            "repair_tree_path_choices": _config_bool(context, "repair_tree_path_choices", False),
+            "repair_tree_branch_choices": _config_bool(context, "repair_tree_branch_choices", False),
+            "repair_tree_mismatch_choices": _config_bool(context, "repair_tree_mismatch_choices", False),
+            "repair_tree_single_child_choices": _config_bool(context, "repair_tree_single_child_choices", False),
+            "repair_tree_leaf_bonus_choices": _config_bool(context, "repair_tree_leaf_bonus_choices", False),
+            "repair_tree_path_include_root": _config_bool(context, "repair_tree_path_include_root", False),
         }
+        _apply_tree_verify_mode(metadata, context)
         return slot.to_candidate_proposal(
             proposal_id=proposal_id,
             allow_bonus=False,
@@ -893,6 +963,32 @@ def _official_draft_job_groups(job_items: list[Any], draft_runners: dict[str, An
     return [groups[key] for key in order]
 
 
+def _run_official_group_tasks(tasks: list[Any], *, context: RuntimeContext) -> list[Any]:
+    """Run independent official draft/grow model groups concurrently."""
+    if not tasks:
+        return []
+    parallelism = _official_group_parallelism(context, len(tasks))
+    if parallelism <= 1 or len(tasks) <= 1:
+        return [task() for task in tasks]
+    with ThreadPoolExecutor(max_workers=parallelism) as executor:
+        futures = [executor.submit(task) for task in tasks]
+        return [future.result() for future in futures]
+
+
+def _official_group_parallelism(context: RuntimeContext, group_count: int) -> int:
+    configured: int | None = None
+    for source in (context.method_config, context.run_config):
+        if source.get("official_draft_group_parallelism") is not None:
+            configured = int(source["official_draft_group_parallelism"])
+            break
+        if source.get("draft_parallelism") is not None:
+            configured = int(source["draft_parallelism"])
+            break
+    if configured is None or configured <= 0:
+        configured = group_count
+    return max(1, min(int(group_count), int(configured)))
+
+
 def _official_generation_metadata(
     generation: TreeDraftGeneration,
     *,
@@ -914,6 +1010,16 @@ def _official_generation_metadata(
     metadata["tree_max_depth"] = max((node.depth for node in generation.tree.nodes), default=0)
     metadata["tree_snapshot"] = generation.tree.to_dict()
     metadata["force_root_guard"] = _config_bool(context, "force_root_guard", False)
+    metadata["guard_tree_root_mismatch"] = _config_bool(context, "guard_tree_root_mismatch", False)
+    metadata["root_guard_substitute_only"] = _config_bool(context, "root_guard_substitute_only", False)
+    metadata["force_tree_choice_guard"] = _config_bool(context, "force_tree_choice_guard", False)
+    metadata["repair_tree_path_choices"] = _config_bool(context, "repair_tree_path_choices", False)
+    metadata["repair_tree_branch_choices"] = _config_bool(context, "repair_tree_branch_choices", False)
+    metadata["repair_tree_mismatch_choices"] = _config_bool(context, "repair_tree_mismatch_choices", False)
+    metadata["repair_tree_single_child_choices"] = _config_bool(context, "repair_tree_single_child_choices", False)
+    metadata["repair_tree_leaf_bonus_choices"] = _config_bool(context, "repair_tree_leaf_bonus_choices", False)
+    metadata["repair_tree_path_include_root"] = _config_bool(context, "repair_tree_path_include_root", False)
+    _apply_tree_verify_mode(metadata, context)
     metadata["official_specedge_state"] = True
     metadata["official_batch_tree"] = True
     metadata["official_draft_group_size"] = int(group_size)
@@ -927,7 +1033,7 @@ def _official_reused_state_metadata(
     slot: Any,
     context: RuntimeContext,
 ) -> dict[str, Any]:
-    return {
+    metadata = {
         "prefix_ids": list(session.prefix_ids),
         "remaining_tokens": int(session.remaining_tokens),
         "allow_bonus": False
@@ -938,11 +1044,37 @@ def _official_reused_state_metadata(
         "tree_max_depth": max((node.depth for node in slot.nodes), default=0),
         "tree_snapshot": slot.to_candidate_tree().to_dict(),
         "force_root_guard": _config_bool(context, "force_root_guard", False),
+        "guard_tree_root_mismatch": _config_bool(context, "guard_tree_root_mismatch", False),
+        "root_guard_substitute_only": _config_bool(context, "root_guard_substitute_only", False),
+        "force_tree_choice_guard": _config_bool(context, "force_tree_choice_guard", False),
+        "repair_tree_path_choices": _config_bool(context, "repair_tree_path_choices", False),
+        "repair_tree_branch_choices": _config_bool(context, "repair_tree_branch_choices", False),
+        "repair_tree_mismatch_choices": _config_bool(context, "repair_tree_mismatch_choices", False),
+        "repair_tree_single_child_choices": _config_bool(context, "repair_tree_single_child_choices", False),
+        "repair_tree_leaf_bonus_choices": _config_bool(context, "repair_tree_leaf_bonus_choices", False),
+        "repair_tree_path_include_root": _config_bool(context, "repair_tree_path_include_root", False),
         "official_specedge_state": True,
         "official_batch_tree": True,
         "official_state_reused_tree": True,
         "official_needs_prefix_tail_forward": bool(slot.needs_prefix_tail_forward),
     }
+    _apply_tree_verify_mode(metadata, context)
+    return metadata
+
+
+def _apply_tree_verify_mode(metadata: dict[str, Any], context: RuntimeContext) -> None:
+    raw = context.method_config.get("target_tree_verify_mode")
+    if raw is None:
+        raw = context.run_config.get("target_tree_verify_mode")
+    if raw is None:
+        raw = context.method_config.get("tree_forward_verify_mode")
+    if raw is None:
+        raw = context.run_config.get("tree_forward_verify_mode")
+    if raw is None:
+        return
+    value = str(raw).strip()
+    if value:
+        metadata["tree_forward_verify_mode"] = value
 
 
 def _tree_statuses_from_metadata(metadata: dict[str, Any]) -> dict[int, OfficialTreeStatus]:

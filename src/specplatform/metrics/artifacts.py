@@ -90,6 +90,9 @@ def write_request_results_json(results: list[Any], path: str | Path) -> None:
             "output_token_ids": list(result.output_token_ids),
             "proposals": list(result.proposals),
             "stop_reason": result.stop_reason,
+            "start_ns": getattr(result, "start_ns", None),
+            "end_ns": getattr(result, "end_ns", None),
+            "e2e_latency_ms": getattr(result, "e2e_latency_ms", None),
         }
         for result in results
     ]

@@ -437,7 +437,6 @@ def _build_worker_batch_lanes(plt: Any, events: list[PhaseEvent]) -> Any:
         "verify.batch_total",
         "accept.apply",
         "pipeline.planner_wait",
-        "pipeline.draft_ready_wait",
         "pipeline.reconcile",
         "session.append",
     }
@@ -502,31 +501,19 @@ def _build_worker_batch_lanes(plt: Any, events: list[PhaseEvent]) -> Any:
                 y,
                 duration_ms,
                 left=start_ms,
-                color=_color_for(colors, _phase_root(str(block["phase"]))),
+                color=_color_for(colors, _lane_color_key(str(block["phase"]))),
                 alpha=0.92,
                 edgecolor="black",
                 linewidth=0.35,
                 zorder=2,
             )
-            label = _lane_block_label(block)
-            if label and duration_ms >= 180.0:
-                ax.text(
-                    start_ms + duration_ms / 2,
-                    y,
-                    label,
-                    ha="center",
-                    va="center",
-                    fontsize=8,
-                    color="white",
-                    clip_on=True,
-                )
     ax.set_yticks(range(len(lane_names)))
     ax.set_yticklabels(lane_names, fontsize=9)
     ax.invert_yaxis()
     ax.set_xlabel("relative time (ms)")
     ax.set_title("Pipeline lanes (main leaf spans + round background)")
     ax.grid(axis="x", alpha=0.25)
-    _add_phase_legend(ax, colors, ["draft", "verify", "scheduler", "accept", "session", "runtime"])
+    _add_phase_legend(ax, colors, ["draft", "proactive", "verify", "scheduler", "accept", "session", "runtime"])
     fig.tight_layout()
     return fig
 
@@ -732,7 +719,19 @@ def _phase_colors(plt: Any) -> dict[str, Any]:
         "artifact",
         "plot",
     ]
-    return {name: palette[index % len(palette)] for index, name in enumerate(names)}
+    colors = {name: palette[index % len(palette)] for index, name in enumerate(names)}
+    colors.update(
+        {
+            "scheduler": "#ff7f0e",
+            "draft": "#2ca02c",
+            "proactive": "#4c78a8",
+            "verify": "#d62728",
+            "accept": "#9467bd",
+            "session": "#8c564b",
+            "runtime": "#9ecae1",
+        }
+    )
+    return colors
 
 
 def _color_for(colors: dict[str, Any], phase: str) -> Any:
@@ -741,6 +740,12 @@ def _color_for(colors: dict[str, Any], phase: str) -> Any:
 
 def _phase_root(phase: str) -> str:
     return phase.split(".", maxsplit=1)[0]
+
+
+def _lane_color_key(phase: str) -> str:
+    if phase in {"draft.proactive", "draft.reuse_proactive"}:
+        return "proactive"
+    return _phase_root(phase)
 
 
 def _has_bounds(event: PhaseEvent) -> bool:

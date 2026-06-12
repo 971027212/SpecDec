@@ -63,6 +63,20 @@ class SLEDDynamicCandidateStrategy(CandidateStrategy):
         metadata["method"] = "sled_dynamic"
         metadata["confidence_threshold"] = threshold
         metadata["edge_device_worker_id"] = metadata.get("runner_id")
+        decoding = _decoding_from_context(context, metadata)
+        if decoding:
+            metadata["decoding"] = decoding
+            if decoding.get("mode") is not None:
+                metadata["decoding_mode"] = decoding["mode"]
+        run_id = _target_session_run_id(context)
+        if run_id is not None:
+            metadata["target_session_run_id"] = str(run_id)
+        verify_backend = _target_linear_verify_backend(context)
+        if verify_backend:
+            metadata["linear_verify_backend"] = str(verify_backend)
+        max_group_size = _target_linear_batch_session_max_group_size(context)
+        if max_group_size is not None:
+            metadata["linear_batch_session_max_group_size"] = int(max_group_size)
         runner_id = str(metadata.get("runner_id") or "draft")
         proposal_id = f"{self.proposal_prefix}:{session.request_id}:{session.step_idx}:{runner_id}"
 
@@ -101,6 +115,11 @@ class SLEDAsyncDraftPolicy(ProactiveDraftPolicy):
         prefix_ids = [int(token_id) for token_id in proposal.metadata.get("prefix_ids", [])]
         if not prefix_ids:
             return None
+        if (
+            _config_bool(context, "sled_async_skip_proactive_after_confidence_stop", False)
+            and str(proposal.metadata.get("dynamic_stop_reason") or "") == "confidence_below_threshold"
+        ):
+            return None
         proactive_prefix = [*prefix_ids, *[int(token_id) for token_id in proposal.tokens]]
         remaining_tokens = int(session.max_new_tokens) - (len(proactive_prefix) - len(session.prompt_ids))
         if remaining_tokens <= 0:
@@ -112,7 +131,7 @@ class SLEDAsyncDraftPolicy(ProactiveDraftPolicy):
         )
         if max_tokens <= 0:
             return None
-        threshold = _confidence_threshold(context, self.confidence_threshold)
+        threshold = _confidence_threshold(context, self.confidence_threshold, proposal=proposal)
         generation: DraftGeneration = draft_runner.generate_tokens_until_confidence_drop(
             prefix_ids=proactive_prefix,
             max_tokens=max_tokens,
@@ -143,6 +162,15 @@ class SLEDAsyncDraftPolicy(ProactiveDraftPolicy):
                 "parent_proposal_id": proposal.proposal_id,
             }
         )
+        run_id = _target_session_run_id(context) or proposal.metadata.get("target_session_run_id")
+        if run_id is not None:
+            metadata["target_session_run_id"] = str(run_id)
+        verify_backend = _target_linear_verify_backend(context) or proposal.metadata.get("linear_verify_backend")
+        if verify_backend:
+            metadata["linear_verify_backend"] = str(verify_backend)
+        max_group_size = _target_linear_batch_session_max_group_size(context)
+        if max_group_size is not None:
+            metadata["linear_batch_session_max_group_size"] = int(max_group_size)
         runner_id = str(metadata.get("runner_id") or proposal.worker_id or "draft")
         proposal_id = f"{self.proposal_prefix}:{session.request_id}:{session.step_idx}:{proposal.proposal_id}"
         return CandidateProposal(
@@ -178,12 +206,12 @@ class SLEDAsyncReconcilePolicy(ReconcilePolicy):
         accepted_all_parent = (
             len(accept_result.accepted_tokens) == len(proposal.tokens)
             and not accept_result.rejected_tokens
-            and accept_result.bonus_token is None
         )
-        if proactive_prefix == committed_prefix and accepted_all_parent:
+        proactive_token_count = len(proactive_proposal.tokens)
+        if proactive_prefix == committed_prefix and accepted_all_parent and accept_result.bonus_token is None:
             return ReconcileResult(
                 reused_proposal=proactive_proposal,
-                reused_token_count=int(proactive_proposal.draft_length),
+                reused_token_count=proactive_token_count,
                 aligned=True,
                 metadata={
                     "reason": "prefix_aligned_after_full_parent_accept",
@@ -192,8 +220,48 @@ class SLEDAsyncReconcilePolicy(ReconcilePolicy):
                     "sled_async_reuse": True,
                 },
             )
+        if (
+            accepted_all_parent
+            and accept_result.bonus_token is not None
+            and len(proactive_proposal.tokens) > 0
+            and proactive_prefix == committed_prefix[:-1]
+            and int(proactive_proposal.tokens[0]) == int(accept_result.bonus_token)
+        ):
+            remaining_tokens = [int(token_id) for token_id in proactive_proposal.tokens[1:]]
+            reused_proposal = None
+            if remaining_tokens:
+                reused_proposal = CandidateProposal(
+                    proposal_id=f"{proactive_proposal.proposal_id}:after-bonus",
+                    request_id=proactive_proposal.request_id,
+                    worker_id=proactive_proposal.worker_id,
+                    shape="linear",
+                    tokens=remaining_tokens,
+                    draft_length=len(remaining_tokens),
+                    timing=dict(proactive_proposal.timing),
+                    metadata={
+                        **dict(proactive_proposal.metadata),
+                        "prefix_ids": list(committed_prefix),
+                        "parent_proposal_id": proactive_proposal.proposal_id,
+                        "sled_async_bonus_aligned": True,
+                    },
+                )
+            return ReconcileResult(
+                reused_proposal=reused_proposal,
+                reused_token_count=proactive_token_count,
+                aligned=True,
+                metadata={
+                    "reason": "bonus_aligned_with_proactive_head",
+                    "accepted_output_tokens": list(accept_result.output_token_ids),
+                    "proactive_prefix_len": len(proactive_prefix),
+                    "committed_prefix_len": len(committed_prefix),
+                    "bonus_token": int(accept_result.bonus_token),
+                    "trimmed_reused_token_count": len(remaining_tokens),
+                    "sled_async_reuse": reused_proposal is not None,
+                    "sled_async_bonus_aligned": True,
+                },
+            )
         return ReconcileResult(
-            discarded_token_count=int(proactive_proposal.draft_length),
+            discarded_token_count=proactive_token_count,
             aligned=False,
             metadata={
                 "reason": "prefix_mismatch_or_parent_rejected",
@@ -224,6 +292,7 @@ class SLEDPlanningPolicy(PlanningPolicy):
     default_draft_ms_per_token: float = 12.0
     _request_worker_map: dict[str, str] = field(default_factory=dict, init=False, repr=False)
     _assignment_cursor: int = field(default=0, init=False, repr=False)
+    _initial_request_count: int | None = field(default=None, init=False, repr=False)
 
     def plan(
         self,
@@ -234,9 +303,23 @@ class SLEDPlanningPolicy(PlanningPolicy):
     ) -> PlanHints:
         del history
         request_ids = [str(session.request_id) for session in active_sessions]
+        if self._initial_request_count is None or len(request_ids) > self._initial_request_count:
+            self._initial_request_count = len(request_ids)
+        planning_request_count = int(self._initial_request_count or len(request_ids))
         worker_ids = _resource_worker_ids(resources)
         worker_metadata = _resource_worker_metadata(resources)
-        assignment = self._edge_device_assignment(active_sessions, worker_ids, worker_metadata)
+        max_speculation_tokens, adaptive_metadata = _effective_max_speculation_tokens(
+            context,
+            configured_tokens=self.max_speculation_tokens,
+            request_count=len(request_ids),
+            worker_count=len(worker_ids),
+        )
+        assignment = self._edge_device_assignment(
+            active_sessions,
+            worker_ids,
+            worker_metadata,
+            max_speculation_tokens=max_speculation_tokens,
+        )
         batch_size = _batch_size(
             context,
             "sled_batch_size",
@@ -249,7 +332,23 @@ class SLEDPlanningPolicy(PlanningPolicy):
             batch_size=batch_size,
             ready_time_ms=assignment["ready_time_ms"],
         )
-        threshold = _confidence_threshold(context, self.confidence_threshold)
+        configured_confidence_threshold = _confidence_threshold(context, self.confidence_threshold)
+        threshold, threshold_metadata = _effective_confidence_threshold(
+            context,
+            configured_threshold=configured_confidence_threshold,
+            request_count=planning_request_count,
+            worker_count=len(worker_ids),
+        )
+        draft_job_metadata_by_request = {
+            request_id: {
+                "method_config_overrides": {
+                    "sled_confidence_threshold": threshold,
+                },
+                "sled_effective_confidence_threshold": threshold,
+                "sled_configured_confidence_threshold": configured_confidence_threshold,
+            }
+            for request_id in request_ids
+        }
         return PlanHints(
             draft_lengths=assignment["draft_lengths"],
             worker_preferences=assignment["worker_preferences"],
@@ -261,15 +360,22 @@ class SLEDPlanningPolicy(PlanningPolicy):
                 "single_edge_device_per_request": True,
                 "dynamic_drafting": True,
                 "confidence_threshold": threshold,
-                "max_speculation_tokens": int(self.max_speculation_tokens),
+                "configured_confidence_threshold": configured_confidence_threshold,
+                "max_speculation_tokens": int(max_speculation_tokens),
+                "configured_max_speculation_tokens": int(self.max_speculation_tokens),
                 "shared_server_batch_verification": True,
                 "static_batch_size": batch_size,
+                "active_request_count": len(request_ids),
+                "initial_request_count": planning_request_count,
                 "worker_count": len(worker_ids),
                 "estimated_worker_load_ms": dict(assignment["worker_load_ms"]),
                 "estimated_ready_time_ms": dict(assignment["ready_time_ms"]),
                 "request_worker_assignment": dict(assignment["worker_preferences"]),
                 "assignment_trace": list(assignment["assignment_trace"]),
                 "assignment_objective": "stable_edge_device_assignment_with_confidence_triggered_verification",
+                "draft_job_metadata_by_request": draft_job_metadata_by_request,
+                **adaptive_metadata,
+                **threshold_metadata,
             },
         )
 
@@ -278,13 +384,16 @@ class SLEDPlanningPolicy(PlanningPolicy):
         active_sessions: list[Any],
         worker_ids: list[str],
         worker_metadata: dict[str, dict[str, Any]],
+        *,
+        max_speculation_tokens: int | None = None,
     ) -> dict[str, Any]:
+        effective_max_tokens = int(max_speculation_tokens or self.max_speculation_tokens)
         if not worker_ids:
             return {
                 "worker_preferences": {},
                 "draft_lengths": {
                     str(session.request_id): _clamp_depth(
-                        self.max_speculation_tokens,
+                        effective_max_tokens,
                         min_depth=self.min_depth,
                         max_depth=self.max_depth,
                         remaining=getattr(session, "remaining_tokens", None),
@@ -312,7 +421,7 @@ class SLEDPlanningPolicy(PlanningPolicy):
                 self._request_worker_map[request_id] = assigned_worker
             assert assigned_worker is not None
             depth_cap = _clamp_depth(
-                self.max_speculation_tokens,
+                effective_max_tokens,
                 min_depth=self.min_depth,
                 max_depth=self.max_depth,
                 remaining=getattr(session, "remaining_tokens", None),
@@ -351,14 +460,121 @@ class SLEDPlanningPolicy(PlanningPolicy):
         return worker_id
 
 
-def _confidence_threshold(context: RuntimeContext, default: float) -> float:
-    raw = context.method_config.get("sled_confidence_threshold")
+def _confidence_threshold(
+    context: RuntimeContext,
+    default: float,
+    *,
+    proposal: CandidateProposal | None = None,
+) -> float:
+    raw = None
+    if proposal is not None:
+        raw = dict(proposal.metadata or {}).get("confidence_threshold")
+    if raw is None:
+        raw = context.method_config.get("sled_confidence_threshold")
     if raw is None:
         raw = context.method_config.get("confidence_threshold")
     threshold = float(default if raw is None else raw)
     if threshold < 0.0 or threshold > 1.0:
         raise ValueError("SLED confidence_threshold must be in [0, 1].")
     return threshold
+
+
+def _target_session_run_id(context: RuntimeContext) -> Any:
+    """Return the A100 target-session namespace for this invocation."""
+    return context.run_config.get("target_session_run_id") or context.run_config.get("run_id")
+
+
+def _target_linear_batch_session_max_group_size(context: RuntimeContext) -> Any:
+    """Return an optional target-backend diagnostic batch-session group size."""
+    raw = context.run_config.get("target_linear_batch_session_max_group_size")
+    if raw is None:
+        raw = context.method_config.get("target_linear_batch_session_max_group_size")
+    return raw
+
+
+def _target_linear_verify_backend(context: RuntimeContext) -> Any:
+    """Return an optional target-backend linear verify mode."""
+    raw = context.run_config.get("target_linear_verify_backend")
+    if raw is None:
+        raw = context.method_config.get("target_linear_verify_backend")
+    return raw
+
+
+def _decoding_from_context(context: RuntimeContext, metadata: dict[str, Any]) -> dict[str, Any]:
+    decoding = {
+        **dict(context.run_config.get("decoding") or {}),
+        **dict(context.method_config.get("decoding") or {}),
+        **dict(metadata.get("decoding") or {}),
+    }
+    for key in ("decoding_mode", "temperature", "top_p", "top_k", "seed"):
+        target_key = "mode" if key == "decoding_mode" else key
+        if target_key in decoding:
+            continue
+        if key in context.run_config:
+            decoding[target_key] = context.run_config[key]
+        if key in context.method_config:
+            decoding[target_key] = context.method_config[key]
+    return {key: value for key, value in decoding.items() if value is not None}
+
+
+def _effective_max_speculation_tokens(
+    context: RuntimeContext,
+    *,
+    configured_tokens: int,
+    request_count: int,
+    worker_count: int,
+) -> tuple[int, dict[str, Any]]:
+    configured = max(1, int(configured_tokens))
+    enabled = _config_bool(context, "sled_adaptive_max_speculation_enabled", False)
+    target_tokens = int(context.method_config.get("sled_adaptive_max_speculation_tokens", configured) or configured)
+    min_requests = int(context.method_config.get("sled_adaptive_min_request_count", 2) or 2)
+    min_workers = int(context.method_config.get("sled_adaptive_min_worker_count", 2) or 2)
+    eligible = bool(enabled and request_count >= min_requests and worker_count >= min_workers)
+    effective = max(configured, target_tokens) if eligible else configured
+    return effective, {
+        "adaptive_max_speculation_enabled": bool(enabled),
+        "adaptive_max_speculation_applied": bool(eligible and effective != configured),
+        "adaptive_max_speculation_tokens": int(effective),
+        "adaptive_max_speculation_target_tokens": int(target_tokens),
+        "adaptive_max_speculation_min_request_count": int(min_requests),
+        "adaptive_max_speculation_min_worker_count": int(min_workers),
+    }
+
+
+def _effective_confidence_threshold(
+    context: RuntimeContext,
+    *,
+    configured_threshold: float,
+    request_count: int,
+    worker_count: int,
+) -> tuple[float, dict[str, Any]]:
+    configured = float(configured_threshold)
+    enabled = _config_bool(context, "sled_adaptive_confidence_threshold_enabled", False)
+    target_threshold = float(
+        context.method_config.get("sled_adaptive_confidence_threshold", configured) or configured
+    )
+    max_requests = int(context.method_config.get("sled_adaptive_confidence_max_request_count", 0) or 0)
+    min_workers = int(context.method_config.get("sled_adaptive_confidence_min_worker_count", 2) or 2)
+    include_single_request = _config_bool(
+        context,
+        "sled_adaptive_confidence_include_single_request",
+        True,
+    )
+    request_eligible = max_requests <= 0 or request_count <= max_requests
+    worker_eligible = worker_count >= min_workers or (include_single_request and request_count <= 1)
+    eligible = bool(enabled and request_eligible and worker_eligible)
+    effective = target_threshold if eligible else configured
+    if effective < 0.0 or effective > 1.0:
+        raise ValueError("SLED adaptive confidence_threshold must be in [0, 1].")
+    return effective, {
+        "adaptive_confidence_threshold_enabled": bool(enabled),
+        "adaptive_confidence_threshold_applied": bool(eligible and effective != configured),
+        "adaptive_confidence_threshold": float(effective),
+        "adaptive_confidence_threshold_target": float(target_threshold),
+        "adaptive_confidence_threshold_max_request_count": int(max_requests),
+        "adaptive_confidence_threshold_min_worker_count": int(min_workers),
+        "adaptive_confidence_threshold_include_single_request": bool(include_single_request),
+    }
 
 
 def _config_bool(context: RuntimeContext, key: str, default: bool) -> bool:

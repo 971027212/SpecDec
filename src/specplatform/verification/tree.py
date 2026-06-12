@@ -7,7 +7,7 @@ from time import perf_counter_ns
 from typing import Any
 
 from specplatform.core import CandidateNode, CandidateProposal, RuntimeContext, VerificationResult
-from specplatform.model import CausalLMRunner, TreeForwardChoice, TreeForwardInput, TreeForwardNode
+from specplatform.model import CausalLMRunner, LinearForwardInput, TreeForwardChoice, TreeForwardInput, TreeForwardNode
 from specplatform.verification.base import VerifierBackend
 from specplatform.verification.schema import TreeVerifyRequest, TreeVerifyResponse
 
@@ -34,6 +34,7 @@ class TreeVerifier(VerifierBackend):
             prefix_ids=_proposal_prefix_ids(proposal),
             tree=proposal.tree,
             eos_token_ids=_eos_token_ids(proposal, context),
+            decoding=dict(proposal.metadata.get("decoding") or {}),
             allow_bonus=bool(proposal.metadata.get("allow_bonus", True)),
             metadata=dict(proposal.metadata),
         )
@@ -72,6 +73,7 @@ class TreeVerifier(VerifierBackend):
                 prefix_ids=_proposal_prefix_ids(proposal),
                 tree=proposal.tree,
                 eos_token_ids=_eos_token_ids(proposal, context),
+                decoding=dict(proposal.metadata.get("decoding") or {}),
                 allow_bonus=bool(proposal.metadata.get("allow_bonus", True)),
                 metadata=dict(proposal.metadata),
             )
@@ -141,7 +143,7 @@ class TreeVerifier(VerifierBackend):
             requests,
             start_index=0,
         )
-        responses: list[TreeVerifyResponse] = []
+        prepared: list[dict[str, Any]] = []
         for index, request in enumerate(requests):
             nodes_by_id = request.tree.nodes_by_id()
             children_by_parent = request.tree.children_by_parent()
@@ -157,11 +159,28 @@ class TreeVerifier(VerifierBackend):
                 choice_specs,
                 start_index=1,
             )
+            prepared.append(
+                {
+                    "request": request,
+                    "nodes_by_id": nodes_by_id,
+                    "children_by_parent": children_by_parent,
+                    "choice_specs": choice_specs,
+                    "forward_events": [batch_events[index], *guard_events],
+                    "repair_start_index": 1 + len(guard_events),
+                    "repair_event_count": 0,
+                }
+            )
+
+        _repair_tree_forward_path_choices_batch(self.model, prepared)
+
+        responses: list[TreeVerifyResponse] = []
+        for index, state in enumerate(prepared):
+            request = state["request"]
             response = _response_from_choice_specs(
                 self.model,
                 request,
-                choice_specs,
-                [batch_events[index], *guard_events],
+                state["choice_specs"],
+                state["forward_events"],
             )
             response = _with_batch_timing(
                 response,
@@ -214,6 +233,15 @@ class TreeVerifier(VerifierBackend):
                 start_index=len(forward_events),
             )
             forward_events.extend(guard_events)
+            choice_specs, repair_events = _repair_tree_forward_path_choices(
+                self.model,
+                request,
+                nodes_by_id,
+                children_by_parent,
+                choice_specs,
+                start_index=len(forward_events),
+            )
+            forward_events.extend(repair_events)
         else:
             parent_ids = list(children_by_parent)
             parent_prefixes = [
@@ -256,7 +284,7 @@ def _response_from_choice_specs(
     choices_by_parent: dict[int | None, dict[str, Any]] = {}
 
     for parent_id, prefix_len, target_token in choice_specs:
-        children = children_by_parent[parent_id]
+        children = children_by_parent.get(parent_id, [])
         matched_child = _select_matching_child(children, target_token)
         choice = {
             "parent_node_id": parent_id,
@@ -270,6 +298,7 @@ def _response_from_choice_specs(
 
     accepted_node_ids: list[int] = []
     bonus_token: int | None = None
+    bonus_from_tree_choice = False
     current_parent: int | None = None
     while True:
         accepted_tokens = _tokens_for_node_ids(accepted_node_ids, request)
@@ -279,14 +308,19 @@ def _response_from_choice_specs(
         children = children_by_parent.get(current_parent, [])
         if not children:
             if request.allow_bonus:
-                bonus_token, forward_event = _timed_greedy_next_token(
-                    model,
-                    [*request.prefix_ids, *accepted_tokens],
-                    index=len(target_choices),
-                    kind="bonus",
-                    metadata={"parent_node_id": current_parent},
-                )
-                forward_events.append(forward_event)
+                bonus_choice = choices_by_parent.get(current_parent)
+                if bonus_choice is not None:
+                    bonus_token = int(bonus_choice["target_token_id"])
+                    bonus_from_tree_choice = True
+                else:
+                    bonus_token, forward_event = _timed_greedy_next_token(
+                        model,
+                        [*request.prefix_ids, *accepted_tokens],
+                        index=len(target_choices),
+                        kind="bonus",
+                        metadata={"parent_node_id": current_parent},
+                    )
+                    forward_events.append(forward_event)
             break
 
         choice = choices_by_parent[current_parent]
@@ -313,6 +347,7 @@ def _response_from_choice_specs(
         "full_tree_path_matched": _is_leaf(accepted_node_ids[-1], children_by_parent)
         if accepted_node_ids
         else False,
+        "tree_bonus_from_choice": bonus_from_tree_choice,
     }
     return TreeVerifyResponse(
         request_id=request.request_id,
@@ -324,6 +359,257 @@ def _response_from_choice_specs(
         metadata=metadata,
         timing=_target_timing(forward_events),
     )
+
+
+def _repair_tree_forward_path_choices(
+    model: CausalLMRunner,
+    request: TreeVerifyRequest,
+    nodes_by_id: dict[int, CandidateNode],
+    children_by_parent: dict[int | None, list[CandidateNode]],
+    choice_specs: list[tuple[int | None, int, int]],
+    *,
+    start_index: int,
+) -> tuple[list[tuple[int | None, int, int]], list[dict[str, Any]]]:
+    """Repair only the root-to-leaf path that tree verification will commit."""
+    repair_full_path = bool(request.metadata.get("repair_tree_path_choices", False))
+    repair_branch_choices = bool(request.metadata.get("repair_tree_branch_choices", False))
+    repair_mismatch_choices = bool(request.metadata.get("repair_tree_mismatch_choices", False))
+    repair_single_child_choices = bool(request.metadata.get("repair_tree_single_child_choices", False))
+    repair_leaf_bonus = bool(request.metadata.get("repair_tree_leaf_bonus_choices", False))
+    if (
+        not repair_full_path
+        and not repair_branch_choices
+        and not repair_mismatch_choices
+        and not repair_single_child_choices
+        and not repair_leaf_bonus
+    ):
+        return choice_specs, []
+    if not choice_specs:
+        return choice_specs, []
+
+    include_root = bool(request.metadata.get("repair_tree_path_include_root", False))
+    repaired: dict[int | None, tuple[int, int]] = {
+        parent_id: (int(prefix_len), int(target_token))
+        for parent_id, prefix_len, target_token in choice_specs
+    }
+    events: list[dict[str, Any]] = []
+    current_parent: int | None = None
+    while True:
+        children = children_by_parent.get(current_parent, [])
+        if not children:
+            if repair_leaf_bonus and request.allow_bonus and current_parent in repaired:
+                prefix_len, target_token = repaired[current_parent]
+                prefix_ids = [*request.prefix_ids, *_path_tokens(current_parent, nodes_by_id)]
+                safe_token, event = _timed_greedy_next_token(
+                    model,
+                    prefix_ids,
+                    index=start_index + len(events),
+                    kind="tree_leaf_bonus_repair",
+                    metadata={
+                        "parent_node_id": current_parent,
+                        "tree_forward_token_id": int(target_token),
+                        "tree_forward_prefix_len": int(prefix_len),
+                        "repair_tree_leaf_bonus_choices": True,
+                    },
+                )
+                event["repaired"] = int(safe_token) != int(target_token)
+                events.append(event)
+                if int(safe_token) != int(target_token):
+                    repaired[current_parent] = (len(prefix_ids), int(safe_token))
+            break
+        if current_parent not in repaired:
+            break
+        prefix_len, target_token = repaired[current_parent]
+        matched_child = _select_matching_child(children, target_token)
+        should_repair = (
+            (repair_full_path and (include_root or current_parent is not None))
+            or (repair_branch_choices and current_parent is not None and len(children) > 1)
+            or (
+                repair_single_child_choices
+                and current_parent is not None
+                and len(children) == 1
+                and matched_child is not None
+            )
+            or (
+                repair_mismatch_choices
+                and current_parent is not None
+                and matched_child is None
+            )
+        )
+        if should_repair:
+            prefix_ids = [*request.prefix_ids, *_path_tokens(current_parent, nodes_by_id)]
+            safe_token, event = _timed_greedy_next_token(
+                model,
+                prefix_ids,
+                index=start_index + len(events),
+                kind="tree_path_repair",
+                metadata={
+                    "parent_node_id": current_parent,
+                    "tree_forward_token_id": int(target_token),
+                    "tree_forward_prefix_len": int(prefix_len),
+                    "repair_tree_path_include_root": include_root,
+                    "repair_tree_branch_choices": repair_branch_choices,
+                    "repair_tree_mismatch_choices": repair_mismatch_choices,
+                    "repair_tree_single_child_choices": repair_single_child_choices,
+                },
+            )
+            event["repaired"] = int(safe_token) != int(target_token)
+            events.append(event)
+            if int(safe_token) != int(target_token):
+                repaired[current_parent] = (len(prefix_ids), int(safe_token))
+                target_token = int(safe_token)
+                matched_child = _select_matching_child(children, target_token)
+
+        if matched_child is None:
+            break
+        current_parent = int(matched_child.node_id)
+
+    return [
+        (parent_id, repaired[parent_id][0], repaired[parent_id][1])
+        if parent_id in repaired
+        else (parent_id, prefix_len, target_token)
+        for parent_id, prefix_len, target_token in choice_specs
+    ], events
+
+
+def _repair_tree_forward_path_choices_batch(
+    model: CausalLMRunner,
+    states: list[dict[str, Any]],
+) -> None:
+    """Batch path repairs across requests in one verify batch."""
+    active = [True for _state in states]
+    current_parents: list[int | None] = [None for _state in states]
+    repaired_by_state: list[dict[int | None, tuple[int, int]]] = [
+        {
+            parent_id: (int(prefix_len), int(target_token))
+            for parent_id, prefix_len, target_token in state["choice_specs"]
+        }
+        for state in states
+    ]
+    while any(active):
+        repair_items: list[tuple[int, int | None, int, int, list[int]]] = []
+        progressed = False
+        for state_index, state in enumerate(states):
+            if not active[state_index]:
+                continue
+            current_parent = current_parents[state_index]
+            children = state["children_by_parent"].get(current_parent, [])
+            if current_parent not in repaired_by_state[state_index]:
+                active[state_index] = False
+                continue
+
+            prefix_len, target_token = repaired_by_state[state_index][current_parent]
+            request: TreeVerifyRequest = state["request"]
+            repair_full_path = bool(request.metadata.get("repair_tree_path_choices", False))
+            repair_branch_choices = bool(request.metadata.get("repair_tree_branch_choices", False))
+            repair_mismatch_choices = bool(request.metadata.get("repair_tree_mismatch_choices", False))
+            repair_single_child_choices = bool(request.metadata.get("repair_tree_single_child_choices", False))
+            repair_leaf_bonus = bool(request.metadata.get("repair_tree_leaf_bonus_choices", False))
+            include_root = bool(request.metadata.get("repair_tree_path_include_root", False))
+            if not children:
+                if repair_leaf_bonus and request.allow_bonus and current_parent in repaired_by_state[state_index]:
+                    prefix_len, target_token = repaired_by_state[state_index][current_parent]
+                    prefix_ids = [
+                        *request.prefix_ids,
+                        *_path_tokens(current_parent, state["nodes_by_id"]),
+                    ]
+                    repair_items.append((state_index, current_parent, int(prefix_len), int(target_token), prefix_ids))
+                    continue
+                active[state_index] = False
+                continue
+            matched_child = _select_matching_child(children, target_token)
+            should_repair = (
+                (repair_full_path and (include_root or current_parent is not None))
+                or (repair_branch_choices and current_parent is not None and len(children) > 1)
+                or (
+                    repair_single_child_choices
+                    and current_parent is not None
+                    and len(children) == 1
+                    and matched_child is not None
+                )
+                or (
+                    repair_mismatch_choices
+                    and current_parent is not None
+                    and matched_child is None
+                )
+            )
+            if should_repair:
+                prefix_ids = [
+                    *request.prefix_ids,
+                    *_path_tokens(current_parent, state["nodes_by_id"]),
+                ]
+                repair_items.append((state_index, current_parent, int(prefix_len), int(target_token), prefix_ids))
+                continue
+
+            matched_child = _select_matching_child(children, target_token)
+            if matched_child is None:
+                active[state_index] = False
+            else:
+                current_parents[state_index] = int(matched_child.node_id)
+                progressed = True
+
+        if repair_items:
+            tokens, events = _timed_greedy_next_tokens_batch(
+                model,
+                [item[4] for item in repair_items],
+                kind="tree_path_repair",
+                metadata_by_item=[
+                    {
+                        "parent_node_id": item[1],
+                        "tree_forward_token_id": item[3],
+                        "tree_forward_prefix_len": item[2],
+                        "repair_tree_path_include_root": bool(
+                            states[item[0]]["request"].metadata.get("repair_tree_path_include_root", False)
+                        ),
+                        "repair_tree_branch_choices": bool(
+                            states[item[0]]["request"].metadata.get("repair_tree_branch_choices", False)
+                        ),
+                        "repair_tree_mismatch_choices": bool(
+                            states[item[0]]["request"].metadata.get("repair_tree_mismatch_choices", False)
+                        ),
+                        "repair_tree_single_child_choices": bool(
+                            states[item[0]]["request"].metadata.get("repair_tree_single_child_choices", False)
+                        ),
+                        "repair_tree_leaf_bonus_choices": bool(
+                            states[item[0]]["request"].metadata.get("repair_tree_leaf_bonus_choices", False)
+                        ),
+                    }
+                    for item in repair_items
+                ],
+            )
+            for item, safe_token, event in zip(repair_items, tokens, events):
+                state_index, current_parent, _prefix_len, target_token, prefix_ids = item
+                state = states[state_index]
+                event_count = int(state.get("repair_event_count") or 0)
+                event["index"] = int(state["repair_start_index"]) + event_count
+                state["repair_event_count"] = event_count + 1
+                event["repaired"] = int(safe_token) != int(target_token)
+                state["forward_events"].append(event)
+                if int(safe_token) != int(target_token):
+                    repaired_by_state[state_index][current_parent] = (len(prefix_ids), int(safe_token))
+                    target_token = int(safe_token)
+
+                matched_child = _select_matching_child(
+                    state["children_by_parent"].get(current_parent, []),
+                    int(target_token),
+                )
+                if matched_child is None:
+                    active[state_index] = False
+                else:
+                    current_parents[state_index] = int(matched_child.node_id)
+                    progressed = True
+
+        if not repair_items and not progressed:
+            break
+
+    for state_index, state in enumerate(states):
+        repaired = repaired_by_state[state_index]
+        state["choice_specs"] = [
+            (parent_id, repaired[parent_id][0], repaired[parent_id][1])
+            if parent_id in repaired
+            else (parent_id, prefix_len, target_token)
+            for parent_id, prefix_len, target_token in state["choice_specs"]
+        ]
 
 
 def _proposal_prefix_ids(proposal: CandidateProposal) -> list[int]:
@@ -363,12 +649,32 @@ def _validate_response_for_request(
             "TreeVerifyResponse contains unknown node ids: "
             f"accepted={unknown_accepted}, rejected={unknown_rejected}."
         )
+    _validate_accepted_path(response.accepted_node_ids, request.tree.nodes_by_id())
     if (
         not request.allow_bonus
         and response.bonus_token is not None
         and len(response.accepted_node_ids) == len(request.tree.nodes)
     ):
         raise ValueError("Verifier returned full-match bonus_token when allow_bonus is false.")
+
+
+def _validate_accepted_path(
+    accepted_node_ids: list[int],
+    nodes_by_id: dict[int, CandidateNode],
+) -> None:
+    parent_id: int | None = None
+    seen: set[int] = set()
+    for raw_node_id in accepted_node_ids:
+        node_id = int(raw_node_id)
+        if node_id in seen:
+            raise ValueError("TreeVerifyResponse accepted_node_ids contains duplicate nodes.")
+        seen.add(node_id)
+        node = nodes_by_id[node_id]
+        expected_parent = None if parent_id is None else int(parent_id)
+        actual_parent = None if node.parent_id is None else int(node.parent_id)
+        if actual_parent != expected_parent:
+            raise ValueError("TreeVerifyResponse accepted_node_ids must be one contiguous root-to-leaf path.")
+        parent_id = node_id
 
 
 def _path_tokens(parent_id: int | None, nodes_by_id: dict[int, CandidateNode]) -> list[int]:
@@ -434,6 +740,66 @@ def _timed_greedy_next_token(
     return token_id, event
 
 
+def _timed_greedy_next_tokens_batch(
+    model: CausalLMRunner,
+    prefix_ids_batch: list[list[int]],
+    *,
+    kind: str,
+    metadata_by_item: list[dict[str, Any]] | None = None,
+) -> tuple[list[int], list[dict[str, Any]]]:
+    """Run batched next-token queries through the model verification boundary."""
+    if not prefix_ids_batch:
+        return [], []
+    forward_inputs = [
+        LinearForwardInput(
+            prefix_ids=[int(token_id) for token_id in prefix_ids],
+            draft_tokens=[],
+            allow_bonus=True,
+            metadata={"tree_path_repair": True},
+        )
+        for prefix_ids in prefix_ids_batch
+    ]
+    start_ns = perf_counter_ns()
+    outputs = model.linear_verify_batch(forward_inputs)
+    end_ns = perf_counter_ns()
+    if len(outputs) != len(prefix_ids_batch):
+        raise ValueError("linear_verify_batch returned a different number of path repair outputs.")
+    duration_ms = _duration_ms(start_ns, end_ns)
+    attributed_duration_ms = duration_ms / max(1, len(prefix_ids_batch))
+    shared_batch_event_id = f"tree_path_repair_batch:{start_ns}:{len(prefix_ids_batch)}"
+    tokens: list[int] = []
+    events: list[dict[str, Any]] = []
+    metadata_by_item = metadata_by_item or [{} for _prefix in prefix_ids_batch]
+    for batch_index, (prefix_ids, output) in enumerate(zip(prefix_ids_batch, outputs)):
+        if output.bonus_token is None:
+            raise ValueError("Path repair linear_verify_batch output did not include a bonus token.")
+        token_id = int(output.bonus_token)
+        output_metadata = dict(output.metadata or {})
+        event = {
+            "index": 0,
+            "kind": kind,
+            "prefix_len": len(prefix_ids),
+            "token_id": token_id,
+            "start_ns": start_ns,
+            "end_ns": end_ns,
+            "duration_ms": attributed_duration_ms,
+            "shared_duration_ms": duration_ms,
+            "batch_index": batch_index,
+            "batch_size": len(prefix_ids_batch),
+            "shared_batch_event_id": shared_batch_event_id,
+            "target_forward_call_count": int(output_metadata.get("target_forward_call_count") or 1),
+            "metadata": {
+                **output_metadata,
+                **dict(metadata_by_item[batch_index] if batch_index < len(metadata_by_item) else {}),
+                "tree_path_repair_batch": True,
+            },
+        }
+        event.update(dict(metadata_by_item[batch_index] if batch_index < len(metadata_by_item) else {}))
+        tokens.append(token_id)
+        events.append(event)
+    return tokens, events
+
+
 def _timed_tree_forward(
     model: CausalLMRunner,
     request: TreeVerifyRequest,
@@ -444,7 +810,7 @@ def _timed_tree_forward(
     tree_input = TreeForwardInput(
         prefix_ids=list(request.prefix_ids),
         nodes=_tree_forward_nodes(request),
-        metadata=dict(request.metadata),
+        metadata=_tree_forward_metadata(request),
     )
     start_ns = perf_counter_ns()
     output = model.tree_forward(tree_input)
@@ -481,7 +847,7 @@ def _timed_tree_forward_batch(
         TreeForwardInput(
             prefix_ids=list(request.prefix_ids),
             nodes=_tree_forward_nodes(request),
-            metadata=dict(request.metadata),
+            metadata=_tree_forward_metadata(request),
         )
         for request in requests
     ]
@@ -563,6 +929,16 @@ def _guard_tree_forward_root_choice(
     root query only in that anomaly case. When safe root disagrees and is in the
     tree, fall back to the batched verifier for the whole proposal.
     """
+    if bool(request.metadata.get("force_tree_choice_guard", False)):
+        return _safe_tree_choice_specs(
+            model,
+            request,
+            nodes_by_id,
+            children_by_parent,
+            start_index=start_index,
+            metadata={"fallback_reason": "forced_tree_choice_guard"},
+        )
+
     root_choice = next((choice for choice in choice_specs if choice[0] is None), None)
     root_children = children_by_parent.get(None, [])
     if root_choice is None or not root_children:
@@ -570,6 +946,9 @@ def _guard_tree_forward_root_choice(
     root_token = int(root_choice[2])
     root_candidate_tokens = {int(child.token_id) for child in root_children}
     force_root_guard = bool(request.metadata.get("force_root_guard", False))
+    guard_root_mismatch = bool(request.metadata.get("guard_tree_root_mismatch", False))
+    if not force_root_guard and not guard_root_mismatch:
+        return choice_specs, []
     if root_token in root_candidate_tokens and not force_root_guard:
         return choice_specs, []
 
@@ -608,6 +987,19 @@ def _guard_tree_forward_root_choice(
     if safe_root_token == root_token:
         return choice_specs, events
 
+    if bool(request.metadata.get("root_guard_substitute_only", False)):
+        guarded_specs = [
+            (parent_id, prefix_len, safe_root_token if parent_id is None else target_token)
+            for parent_id, prefix_len, target_token in choice_specs
+        ]
+        for event in events:
+            metadata = dict(event.get("metadata") or {})
+            metadata["root_guard_substitute_only"] = True
+            metadata["tree_forward_root_token_id"] = root_token
+            metadata["safe_root_token_id"] = safe_root_token
+            event["metadata"] = metadata
+        return guarded_specs, events
+
     if safe_root_token not in root_candidate_tokens:
         guarded_specs = [
             (parent_id, prefix_len, safe_root_token if parent_id is None else target_token)
@@ -615,28 +1007,48 @@ def _guard_tree_forward_root_choice(
         ]
         return guarded_specs, events
 
+    fallback_specs, fallback_events = _safe_tree_choice_specs(
+        model,
+        request,
+        nodes_by_id,
+        children_by_parent,
+        start_index=start_index + len(events),
+        metadata={
+            "fallback_reason": "tree_root_guard_mismatch",
+            "tree_forward_root_token_id": root_token,
+            "safe_root_token_id": safe_root_token,
+        },
+    )
+    return fallback_specs, [*events, *fallback_events]
+
+
+def _safe_tree_choice_specs(
+    model: CausalLMRunner,
+    request: TreeVerifyRequest,
+    nodes_by_id: dict[int, CandidateNode],
+    children_by_parent: dict[int | None, list[CandidateNode]],
+    *,
+    start_index: int,
+    metadata: dict[str, Any],
+) -> tuple[list[tuple[int | None, int, int]], list[dict[str, Any]]]:
     parent_ids = list(children_by_parent)
     parent_prefixes = [
         [*request.prefix_ids, *_path_tokens(parent_id, nodes_by_id)]
         for parent_id in parent_ids
     ]
-    target_tokens, fallback_events = _timed_tree_choice_tokens(
+    target_tokens, events = _timed_tree_choice_tokens(
         model,
         parent_prefixes,
         parent_ids=parent_ids,
-        start_index=start_index + len(events),
+        start_index=start_index,
     )
-    for event in fallback_events:
-        metadata = dict(event.get("metadata") or {})
-        metadata["fallback_reason"] = "tree_root_guard_mismatch"
-        metadata["tree_forward_root_token_id"] = root_token
-        metadata["safe_root_token_id"] = safe_root_token
-        event["metadata"] = metadata
-    fallback_specs = [
+    for event in events:
+        event["metadata"] = {**dict(event.get("metadata") or {}), **dict(metadata)}
+    specs = [
         (parent_id, len(parent_prefix), target_token)
         for parent_id, parent_prefix, target_token in zip(parent_ids, parent_prefixes, target_tokens)
     ]
-    return fallback_specs, [*events, *fallback_events]
+    return specs, events
 
 
 def _timed_tree_choice_tokens(
@@ -699,6 +1111,7 @@ def _target_timing(forward_events: list[dict[str, Any]]) -> dict[str, Any]:
             if str(event.get("kind", "")).startswith("tree_choice")
             or str(event.get("kind", "")).startswith("tree_attention")
             or str(event.get("kind", "")).startswith("tree_forward")
+            or str(event.get("kind", "")).startswith("tree_path_repair")
         ),
         "kv_events": [],
     }
@@ -720,3 +1133,27 @@ def _tree_forward_nodes(request: TreeVerifyRequest) -> list[TreeForwardNode]:
         )
         for node in request.tree.nodes
     ]
+
+
+def _tree_forward_metadata(request: TreeVerifyRequest) -> dict[str, Any]:
+    """Ask tree-forward backends to return leaf choices for full-match bonus reuse."""
+    metadata = dict(request.metadata)
+    metadata.setdefault("request_id", request.request_id)
+    metadata.setdefault("proposal_id", request.proposal_id)
+    if not request.allow_bonus:
+        return metadata
+    extra_parent_ids = [
+        None if parent_id is None else int(parent_id)
+        for parent_id in list(metadata.get("extra_choice_parent_ids") or [])
+    ]
+    seen_extra = set(extra_parent_ids)
+    parent_ids = {int(node.parent_id) for node in request.tree.nodes if node.parent_id is not None}
+    leaf_ids = [int(node.node_id) for node in request.tree.nodes if int(node.node_id) not in parent_ids]
+    for leaf_id in leaf_ids:
+        if leaf_id not in seen_extra:
+            extra_parent_ids.append(leaf_id)
+            seen_extra.add(leaf_id)
+    if extra_parent_ids:
+        metadata["extra_choice_parent_ids"] = extra_parent_ids
+        metadata["tree_forward_leaf_bonus_choices"] = True
+    return metadata

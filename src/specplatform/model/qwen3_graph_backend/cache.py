@@ -36,10 +36,13 @@ class KVCache:
         self._offset = torch.zeros(
             self.batch_size, device=self.device, dtype=torch.long
         )
+        self.active_batch_size: int | None = None
 
         self.seq_indices = torch.arange(
             max_n_beams, device=self.device, dtype=torch.long
         ).repeat(batch_size)
+        self.source_batch_indices: Optional[torch.Tensor] = None
+        self.return_batch_indices: Optional[torch.Tensor] = None
 
         self.k_cache = torch.zeros(
             (
@@ -99,14 +102,25 @@ class KVCache:
         """
         Update the cache with the given key and value tensors.
         """
+        source_batch_indices = self.source_batch_indices
+        if source_batch_indices is None:
+            source_batch_indices = cache_batch_indices
+        else:
+            source_batch_indices = source_batch_indices.to(self.device)
         self.k_cache[layer_idx, cache_batch_indices, :, cache_seq_indices, :] = k_cache[
-            cache_batch_indices, :, self.seq_indices, :
+            source_batch_indices, :, self.seq_indices, :
         ]
         self.v_cache[layer_idx, cache_batch_indices, :, cache_seq_indices, :] = v_cache[
-            cache_batch_indices, :, self.seq_indices, :
+            source_batch_indices, :, self.seq_indices, :
         ]
 
-        return self.k_cache[layer_idx], self.v_cache[layer_idx]
+        if self.return_batch_indices is not None:
+            return (
+                self.k_cache[layer_idx, self.return_batch_indices],
+                self.v_cache[layer_idx, self.return_batch_indices],
+            )
+        active_batch_size = self.active_batch_size or self.batch_size
+        return self.k_cache[layer_idx, :active_batch_size], self.v_cache[layer_idx, :active_batch_size]
 
     def clear(self, batch_indices: Optional[torch.Tensor] = None):
         with torch.inference_mode():

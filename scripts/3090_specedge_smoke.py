@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-"""3090 侧 SpecEdge V1 smoke runner。
+"""3090-side method smoke runner.
 
-默认跑 target_only、linear、tree 三个方法，并把输出分到
-experiments/<run_id>/{target_only,linear,tree}/，用于验证 tree speculative
-decoding 是否和 target-only greedy 输出一致。
+The public experiment surface includes target-only plus the three optimized
+methods: SpecEdge, SLED, and DIP-SD. Linear and tree verification utilities
+remain as internal building blocks for those methods.
 """
 
 import argparse
@@ -38,6 +38,7 @@ from specplatform.methods import (
     SLEDAsyncReconcilePolicy,
     SLEDDynamicCandidateStrategy,
     SLEDPlanningPolicy,
+    SamplingPrefixAcceptancePolicy,
     SpecEdgeOfficialAcceptancePolicy,
     SpecEdgeOfficialCandidateStrategy,
     SpecEdgeOfficialProactiveDraftPolicy,
@@ -79,6 +80,20 @@ from specplatform.verification import (
 )
 
 
+FOUR_METHODS = (
+    "target_only",
+    "specedge_pipeline",
+    "sled_async",
+    "dip_sd",
+)
+SUPPORTED_METHODS = set(FOUR_METHODS)
+AUTO_SINGLE_FULL_PREFILL_TREE_MODES = {
+    "auto_single_full_prefill",
+    "single_full_prefill",
+    "single_request_full_prefill",
+}
+
+
 @dataclass(frozen=True)
 class PromptSpec:
     """一次实验输入 prompt。"""
@@ -101,14 +116,30 @@ class DraftWarmupResult:
     reset_after_warmup: bool
 
 
+def _resolve_target_tree_verify_mode(mode: object, request_count: int) -> str | None:
+    """Resolve adaptive tree verifier selection before sending metadata to A100."""
+    if mode is None:
+        return None
+    mode_text = str(mode)
+    if mode_text in AUTO_SINGLE_FULL_PREFILL_TREE_MODES:
+        return "full_prefill" if int(request_count) <= 1 else "batch"
+    return mode_text
+
+
 def build_parser() -> argparse.ArgumentParser:
     """解析 smoke 参数。"""
-    parser = argparse.ArgumentParser(description="Run SpecEdge target_only/linear/tree smoke on 3090 -> A100.")
+    parser = argparse.ArgumentParser(
+        description="Run target-only/SpecEdge/SLED/DIP-SD smoke on 3090 -> A100."
+    )
     parser.add_argument("--config", default=None)
     parser.add_argument("--draft-model-path", default=None)
     parser.add_argument("--target-url", default=None)
     parser.add_argument("--target-urls", default=None)
     parser.add_argument("--target-required-replicas", type=int, default=None)
+    parser.add_argument("--target-linear-verify-backend", default=None)
+    parser.add_argument("--target-linear-batch-session-max-group-size", type=int, default=None)
+    parser.add_argument("--target-tree-verify-mode", default=None)
+    parser.add_argument("--reset-target-cache-between-methods", action="store_true")
     parser.add_argument("--prompt", default=None)
     parser.add_argument("--prompts-file", default=None)
     parser.add_argument("--sample-count", type=int, default=None)
@@ -126,6 +157,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-backend-fallback", action="store_true")
     parser.add_argument("--no-zero-draft-fallback", action="store_true")
     parser.add_argument("--sled-confidence-threshold", type=float, default=None)
+    parser.add_argument("--dip-sd-min-batch-count", type=int, default=None)
+    parser.add_argument("--dip-sd-max-batch-count", type=int, default=None)
+    parser.add_argument("--dip-sd-initial-draft-length", type=int, default=None)
+    parser.add_argument("--dip-sd-max-draft-length", type=int, default=None)
+    parser.add_argument("--dip-sd-min-draft-length", type=int, default=None)
+    parser.add_argument("--dip-sd-prefetch-min-tokens", type=int, default=None)
+    parser.add_argument("--dip-sd-prefetch-max-tokens", type=int, default=None)
+    parser.add_argument("--dip-sd-prefetch-use-source-budget-floor", action="store_true")
     parser.add_argument("--dip-sd-calibration-profile", default=None)
     parser.add_argument("--methods", default=None)
     parser.add_argument("--run-id", default=None)
@@ -140,17 +179,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
-    """运行三基线 smoke，并写 artifacts。"""
+    """运行四方法 smoke，并写 artifacts。"""
     args = build_parser().parse_args()
     config = load_config(args.config) if args.config else {}
     settings = _settings(args, config)
     methods = [str(method) for method in as_list(settings["methods"], item_type=str)]
-    method_set = set(methods)
-    if settings.get("sled_strict") and (method_set & {"sled", "sled_async"}):
-        if "sled" in methods:
-            raise ValueError("Strict SLED paper reproduction uses sled_async only; remove sled from run.methods.")
-        if "sled_async" not in methods:
-            raise ValueError("Strict SLED paper reproduction requires sled_async in run.methods.")
+    _validate_public_methods(methods)
     if settings.get("target_require_graph"):
         _assert_target_graph_backend(settings)
     output_root = Path(settings["output_dir"])
@@ -210,6 +244,7 @@ def main() -> None:
     method_results: dict[str, RuntimeRunResult] = {}
 
     if "target_only" in methods:
+        _maybe_reset_target_cache(settings, "target_only")
         target_result = _run_target_only(settings, prompts, eos_token_ids, setup_events)
         method_outputs["target_only"] = _outputs_by_request(target_result)
         method_results["target_only"] = target_result
@@ -221,95 +256,64 @@ def main() -> None:
             metadata=_metadata(settings, "target_only", prompts, target_result),
         )
 
-    if "linear" in methods:
-        transport_profile = _transport_profile(settings)
-        linear_result = _run_runtime_method(
-            settings=settings,
-            method="linear",
-            prompts=prompts,
-            eos_token_ids=eos_token_ids,
-            setup_events=setup_events,
-            draft_runners=draft_registry.runners_for("greedy"),
-            candidate_strategy=LinearCandidateStrategy(),
-            acceptance_policy=GreedyPrefixAcceptancePolicy(),
-            verifier=_linear_verifier(settings, transport_profile),
-            budget=DraftBudget(max_tokens=settings["draft_tokens"]),
-            method_config={},
-        )
-        method_outputs["linear"] = _outputs_by_request(linear_result)
-        method_results["linear"] = linear_result
-        _write_method_artifacts(
-            result=linear_result,
-            output_dir=output_root / "linear",
-            render_plots=not settings["no_plots"],
-            plot_formats=settings["plot_formats"],
-            metadata=_metadata(settings, "linear", prompts, linear_result),
-        )
-
-    if "tree" in methods or "tree_stop_wait" in methods:
-        method_name = "tree_stop_wait" if "tree_stop_wait" in methods else "tree"
-        transport_profile = _transport_profile(settings)
-        tree_result = _run_runtime_method(
-            settings=settings,
-            method=method_name,
-            prompts=prompts,
-            eos_token_ids=eos_token_ids,
-            setup_events=setup_events,
-            draft_runners=draft_registry.runners_for("tree"),
-            candidate_strategy=SpecEdgeTreeCandidateStrategy(
-                default_max_budget=settings["tree_max_budget"],
-                default_max_branch_width=settings["tree_branch_width"],
-            ),
-            acceptance_policy=SpecEdgeTreeAcceptancePolicy(),
-            verifier=HttpTreeVerifierClient(
-                base_url=settings["target_url"],
-                transport_profile=transport_profile,
-                max_batch_items=settings["tree_max_verify_batch_items"],
-            ),
-            budget=DraftBudget(max_tokens=settings["tree_max_depth"], max_branches=settings["tree_branch_width"]),
-            method_config={
-                "max_budget": settings["tree_max_budget"],
-                "max_branch_width": settings["tree_branch_width"],
-            },
-        )
-        method_outputs[method_name] = _outputs_by_request(tree_result)
-        method_results[method_name] = tree_result
-        _write_method_artifacts(
-            result=tree_result,
-            output_dir=output_root / method_name,
-            render_plots=not settings["no_plots"],
-            plot_formats=settings["plot_formats"],
-            metadata=_metadata(settings, method_name, prompts, tree_result),
-        )
-
     if "specedge_pipeline" in methods:
+        _maybe_reset_target_cache(settings, "specedge_pipeline")
         transport_profile = _transport_profile(settings)
-        pipeline_result = _run_pipeline_method(
-            settings=settings,
-            method="specedge_pipeline",
-            prompts=prompts,
-            eos_token_ids=eos_token_ids,
-            setup_events=setup_events,
-            draft_runners=draft_registry.runners_for("tree"),
-            verifier=HttpTreeVerifierClient(
-                base_url=settings["target_url"],
-                transport_profile=transport_profile,
-                max_batch_items=settings["tree_max_verify_batch_items"],
-            ),
-            budget=DraftBudget(max_tokens=settings["tree_max_depth"], max_branches=settings["tree_branch_width"]),
-            method_config={
-                "min_depth": settings["pipeline_min_depth"],
-                "max_depth": settings["pipeline_max_depth"],
-                "max_branch_width": settings["tree_branch_width"],
-                "max_budget": settings["tree_max_budget"],
-                "proactive_max_depth": settings["pipeline_proactive_depth"],
-                "proactive_branch_width": settings["tree_branch_width"],
-                "proactive_max_budget": settings["tree_max_budget"],
-                "disable_bonus": False,
-                "force_root_guard": False,
-                "proactive_force_root_guard": True,
-            },
-        )
+        if _low_parallelism_linear_fallback_enabled(
+            settings,
+            "specedge",
+            request_count=len(prompts),
+            worker_count=len(draft_registry.runners_for("greedy")),
+        ):
+            pipeline_result = _run_low_parallelism_linear_fallback_method(
+                settings=settings,
+                method="specedge_pipeline",
+                prompts=prompts,
+                eos_token_ids=eos_token_ids,
+                setup_events=setup_events,
+                draft_runners=draft_registry.runners_for("greedy"),
+                verifier=_linear_verifier(settings, transport_profile),
+                max_tokens=settings["draft_tokens"],
+            )
+        else:
+            pipeline_result = _run_pipeline_method(
+                settings=settings,
+                method="specedge_pipeline",
+                prompts=prompts,
+                eos_token_ids=eos_token_ids,
+                setup_events=setup_events,
+                draft_runners=draft_registry.runners_for("tree"),
+                verifier=HttpTreeVerifierClient(
+                    base_url=settings["target_url"],
+                    transport_profile=transport_profile,
+                    max_batch_items=settings["tree_max_verify_batch_items"],
+                ),
+                budget=DraftBudget(max_tokens=settings["tree_max_depth"], max_branches=settings["tree_branch_width"]),
+                method_config={
+                    "min_depth": settings["pipeline_min_depth"],
+                    "max_depth": settings["pipeline_max_depth"],
+                    "max_branch_width": settings["tree_branch_width"],
+                    "max_budget": settings["tree_max_budget"],
+                    "proactive_enabled": settings["specedge_proactive_enabled"],
+                    "proactive_max_depth": settings["pipeline_proactive_depth"],
+                    "proactive_branch_width": settings["tree_branch_width"],
+                    "proactive_max_budget": settings["tree_max_budget"],
+                    "disable_bonus": False,
+                    "force_root_guard": settings["specedge_force_root_guard"],
+                    "guard_tree_root_mismatch": settings["specedge_guard_tree_root_mismatch"],
+                    "root_guard_substitute_only": settings["specedge_root_guard_substitute_only"],
+                    "force_tree_choice_guard": settings["specedge_force_tree_choice_guard"],
+                    "proactive_force_root_guard": settings["specedge_proactive_force_root_guard"],
+                    "proactive_force_tree_choice_guard": settings["specedge_proactive_force_tree_choice_guard"],
+                    "repair_tree_path_choices": settings["specedge_repair_tree_path_choices"],
+                    "repair_tree_branch_choices": settings["specedge_repair_tree_branch_choices"],
+                    "repair_tree_mismatch_choices": settings["specedge_repair_tree_mismatch_choices"],
+                    "repair_tree_single_child_choices": settings["specedge_repair_tree_single_child_choices"],
+                    "repair_tree_leaf_bonus_choices": settings["specedge_repair_tree_leaf_bonus_choices"],
+                    "repair_tree_path_include_root": settings["specedge_repair_tree_path_include_root"],
+                    "target_tree_verify_mode": settings["target_tree_verify_mode"],
+                },
+            )
         method_outputs["specedge_pipeline"] = _outputs_by_request(pipeline_result)
         method_results["specedge_pipeline"] = pipeline_result
         _write_method_artifacts(
@@ -321,100 +325,51 @@ def main() -> None:
         )
 
     if "dip_sd" in methods:
+        _maybe_reset_target_cache(settings, "dip_sd")
         transport_profile = _transport_profile(settings)
-        dip_sd_result = _run_distributed_pipeline_method(
-            settings=settings,
-            method="dip_sd",
-            prompts=prompts,
-            eos_token_ids=eos_token_ids,
-            setup_events=setup_events,
-            draft_runners=draft_registry.runners_for("greedy"),
-            candidate_strategy=LinearCandidateStrategy(proposal_prefix="dip-sd-linear"),
-            acceptance_policy=GreedyPrefixAcceptancePolicy(),
-            verifier=_linear_verifier(settings, transport_profile),
-            budget=DraftBudget(max_tokens=settings["dip_sd_max_draft_length"], max_branches=1),
-            method_config={
-                "max_budget": settings["tree_max_budget"],
-                "max_branch_width": 1,
-                "dip_sd_solver": settings["dip_sd_solver"],
-                "dip_sd_min_batch_count": settings["dip_sd_min_batch_count"],
-                "dip_sd_max_batch_count": settings["dip_sd_max_batch_count"],
-                "dip_sd_single_batch_small_request_threshold": settings[
-                    "dip_sd_single_batch_small_request_threshold"
-                ],
-                "dip_sd_initial_draft_length": settings["dip_sd_initial_draft_length"],
-                "dip_sd_max_draft_length": settings["dip_sd_max_draft_length"],
-                "dip_sd_alpha": settings["dip_sd_alpha"],
-                "dip_sd_acceptance": settings["dip_sd_acceptance"],
-                "dip_sd_comm_latency_ms": settings["dip_sd_comm_latency_ms"],
-                "dip_sd_draft_c": settings["dip_sd_draft_c"],
-                "dip_sd_draft_beta": settings["dip_sd_draft_beta"],
-                "dip_sd_verify_c": settings["dip_sd_verify_c"],
-                "dip_sd_verify_beta": settings["dip_sd_verify_beta"],
-                "dip_sd_memory_cap_bytes": settings["dip_sd_memory_cap_bytes"],
-                "dip_sd_plan_cache_enabled": settings["dip_sd_plan_cache_enabled"],
-                "dip_sd_steady_state_enabled": settings["dip_sd_steady_state_enabled"],
-                "dip_sd_worker_assignment_strategy": settings["dip_sd_worker_assignment_strategy"],
-                "dip_sd_prefetch_sticky_worker_enabled": settings[
-                    "dip_sd_prefetch_sticky_worker_enabled"
-                ],
-                "dip_sd_use_measured_worker_latency": settings["dip_sd_use_measured_worker_latency"],
-                "dip_sd_adaptive_draft_length_enabled": settings["dip_sd_adaptive_draft_length_enabled"],
-                "dip_sd_min_draft_length": settings["dip_sd_min_draft_length"],
-                "dip_sd_adaptive_length_target_acceptance": settings[
-                    "dip_sd_adaptive_length_target_acceptance"
-                ],
-                "dip_sd_adaptive_length_min_factor": settings[
-                    "dip_sd_adaptive_length_min_factor"
-                ],
-                "dip_sd_ready_aware_rebatch_enabled": settings["dip_sd_ready_aware_rebatch_enabled"],
-                "dip_sd_ready_aware_rebatch_min_spread_ms": settings[
-                    "dip_sd_ready_aware_rebatch_min_spread_ms"
-                ],
-                "dip_sd_slow_worker_length_threshold": settings["dip_sd_slow_worker_length_threshold"],
-                "dip_sd_slow_worker_length_multiplier": settings["dip_sd_slow_worker_length_multiplier"],
-                "dip_sd_prefetch_adaptive_length_enabled": settings[
-                    "dip_sd_prefetch_adaptive_length_enabled"
-                ],
-                "dip_sd_prefetch_acceptance_lookahead_tokens": settings[
-                    "dip_sd_prefetch_acceptance_lookahead_tokens"
-                ],
-                "dip_sd_prefetch_min_tokens": settings["dip_sd_prefetch_min_tokens"],
-                "dip_sd_prefetch_max_tokens": settings["dip_sd_prefetch_max_tokens"],
-                "dip_sd_prefetch_use_source_budget_floor": settings[
-                    "dip_sd_prefetch_use_source_budget_floor"
-                ],
-                "dip_sd_no_online_solver": settings["dip_sd_no_online_solver"],
-                "dip_sd_no_online_solver_fallback": settings["dip_sd_no_online_solver_fallback"],
-                "dip_sd_offline_plan_table": settings["dip_sd_offline_plan_table"],
-                "dip_sd_offline_plan_prefix_bucket": settings["dip_sd_offline_plan_prefix_bucket"],
-                "dip_sd_acceptance_feedback_enabled": settings["dip_sd_acceptance_feedback_enabled"],
-                "dip_sd_acceptance_feedback_min_draft_tokens": settings[
-                    "dip_sd_acceptance_feedback_min_draft_tokens"
-                ],
-                "dip_sd_acceptance_feedback_prior_weight": settings[
-                    "dip_sd_acceptance_feedback_prior_weight"
-                ],
-                "dip_sd_acceptance_cache_bucket": settings["dip_sd_acceptance_cache_bucket"],
-                "dip_sd_calibration_profile": settings["dip_sd_calibration_profile"],
-                "dip_sd_calibration_enabled": settings["dip_sd_calibration_enabled"],
-                "dip_sd_calibration_applied": settings["dip_sd_calibration_applied"],
-                "dip_sd_calibration_overrides": settings["dip_sd_calibration_overrides"],
-            },
-            planning_policy=DiPSDPlanningPolicy(
-                max_draft_length=settings["dip_sd_max_draft_length"],
-                initial_draft_length=settings["dip_sd_initial_draft_length"],
-                min_batch_count=settings["dip_sd_min_batch_count"],
-                max_batch_count=settings["dip_sd_max_batch_count"],
-                single_batch_small_request_threshold=settings["dip_sd_single_batch_small_request_threshold"],
-                default_acceptance=settings["dip_sd_alpha"],
-                default_comm_latency_ms=settings["dip_sd_comm_latency_ms"],
-                default_draft_c=settings["dip_sd_draft_c"],
-                default_draft_beta=settings["dip_sd_draft_beta"],
-                solver_mode=settings["dip_sd_solver"],
-                plan_cache_enabled=settings["dip_sd_plan_cache_enabled"],
-            ),
-        )
+        if _low_parallelism_linear_fallback_enabled(
+            settings,
+            "dip_sd",
+            request_count=len(prompts),
+            worker_count=len(draft_registry.runners_for("greedy")),
+        ):
+            dip_sd_result = _run_low_parallelism_linear_fallback_method(
+                settings=settings,
+                method="dip_sd",
+                prompts=prompts,
+                eos_token_ids=eos_token_ids,
+                setup_events=setup_events,
+                draft_runners=draft_registry.runners_for("greedy"),
+                verifier=_linear_verifier(settings, transport_profile),
+                max_tokens=settings["draft_tokens"],
+            )
+        else:
+            dip_sd_result = _run_distributed_pipeline_method(
+                settings=settings,
+                method="dip_sd",
+                prompts=prompts,
+                eos_token_ids=eos_token_ids,
+                setup_events=setup_events,
+                draft_runners=draft_registry.runners_for("greedy"),
+                candidate_strategy=LinearCandidateStrategy(proposal_prefix="dip-sd-linear"),
+                acceptance_policy=_linear_acceptance_policy(settings),
+                verifier=_linear_verifier(settings, transport_profile),
+                budget=DraftBudget(max_tokens=settings["dip_sd_max_draft_length"], max_branches=1),
+                method_config=_dip_sd_method_config(settings),
+                planning_policy=DiPSDPlanningPolicy(
+                    max_draft_length=settings["dip_sd_max_draft_length"],
+                    initial_draft_length=settings["dip_sd_initial_draft_length"],
+                    min_batch_count=settings["dip_sd_min_batch_count"],
+                    max_batch_count=settings["dip_sd_max_batch_count"],
+                    single_batch_small_request_threshold=settings["dip_sd_single_batch_small_request_threshold"],
+                    default_acceptance=settings["dip_sd_alpha"],
+                    default_comm_latency_ms=settings["dip_sd_comm_latency_ms"],
+                    default_draft_c=settings["dip_sd_draft_c"],
+                    default_draft_beta=settings["dip_sd_draft_beta"],
+                    solver_mode=settings["dip_sd_solver"],
+                    plan_cache_enabled=settings["dip_sd_plan_cache_enabled"],
+                ),
+            )
         method_outputs["dip_sd"] = _outputs_by_request(dip_sd_result)
         method_results["dip_sd"] = dip_sd_result
         _write_method_artifacts(
@@ -425,57 +380,35 @@ def main() -> None:
             metadata=_metadata(settings, "dip_sd", prompts, dip_sd_result),
         )
 
-    if "sled" in methods:
-        transport_profile = _transport_profile(settings)
-        sled_result = _run_runtime_method(
-            settings=settings,
-            method="sled",
-            prompts=prompts,
-            eos_token_ids=eos_token_ids,
-            setup_events=setup_events,
-            draft_runners=draft_registry.runners_for("greedy"),
-            candidate_strategy=SLEDDynamicCandidateStrategy(
-                proposal_prefix="sled-linear",
-                confidence_threshold=settings["sled_confidence_threshold"],
-            ),
-            acceptance_policy=GreedyPrefixAcceptancePolicy(),
-            verifier=_linear_verifier(settings, transport_profile),
-            budget=DraftBudget(max_tokens=settings["sled_max_speculation_tokens"], max_branches=1),
-            method_config={
-                "max_budget": settings["tree_max_budget"],
-                "max_branch_width": 1,
-                "sled_batch_size": settings["sled_batch_size"],
-                "sled_confidence_threshold": settings["sled_confidence_threshold"],
-            },
-            planning_policy=SLEDPlanningPolicy(
-                min_depth=settings["pipeline_min_depth"],
-                max_depth=settings["pipeline_max_depth"],
-                max_speculation_tokens=settings["sled_max_speculation_tokens"],
-                target_batch_size=settings["sled_batch_size"],
-                confidence_threshold=settings["sled_confidence_threshold"],
-            ),
-        )
-        method_outputs["sled"] = _outputs_by_request(sled_result)
-        method_results["sled"] = sled_result
-        _write_method_artifacts(
-            result=sled_result,
-            output_dir=output_root / "sled",
-            render_plots=not settings["no_plots"],
-            plot_formats=settings["plot_formats"],
-            metadata=_metadata(settings, "sled", prompts, sled_result),
-        )
-
     if "sled_async" in methods:
+        _maybe_reset_target_cache(settings, "sled_async")
         transport_profile = _transport_profile(settings)
-        sled_async_result = _run_sled_async_method(
-            settings=settings,
-            method="sled_async",
-            prompts=prompts,
-            eos_token_ids=eos_token_ids,
-            setup_events=setup_events,
-            draft_runners=draft_registry.runners_for("greedy"),
-            verifier=_linear_verifier(settings, transport_profile),
-        )
+        if _low_parallelism_linear_fallback_enabled(
+            settings,
+            "sled",
+            request_count=len(prompts),
+            worker_count=len(draft_registry.runners_for("greedy")),
+        ):
+            sled_async_result = _run_low_parallelism_linear_fallback_method(
+                settings=settings,
+                method="sled_async",
+                prompts=prompts,
+                eos_token_ids=eos_token_ids,
+                setup_events=setup_events,
+                draft_runners=draft_registry.runners_for("greedy"),
+                verifier=_linear_verifier(settings, transport_profile),
+                max_tokens=settings["draft_tokens"],
+            )
+        else:
+            sled_async_result = _run_sled_async_method(
+                settings=settings,
+                method="sled_async",
+                prompts=prompts,
+                eos_token_ids=eos_token_ids,
+                setup_events=setup_events,
+                draft_runners=draft_registry.runners_for("greedy"),
+                verifier=_linear_verifier(settings, transport_profile),
+            )
         method_outputs["sled_async"] = _outputs_by_request(sled_async_result)
         method_results["sled_async"] = sled_async_result
         _write_method_artifacts(
@@ -502,10 +435,70 @@ def main() -> None:
         print("synced_to:", settings["sync_dest"])
 
 
+def _validate_public_methods(methods: list[str]) -> None:
+    unsupported = sorted(set(methods) - SUPPORTED_METHODS)
+    if unsupported:
+        supported = ", ".join(FOUR_METHODS)
+        rejected = ", ".join(unsupported)
+        raise ValueError(
+            f"Unsupported public method(s): {rejected}. "
+            f"This runner only supports the public method surface: {supported}. "
+            "Linear/tree helpers remain internal building blocks."
+        )
+
+
+def _low_parallelism_linear_fallback_enabled(
+    settings: dict[str, Any],
+    method_prefix: str,
+    *,
+    request_count: int,
+    worker_count: int,
+) -> bool:
+    if not bool(settings.get(f"{method_prefix}_low_parallelism_linear_fallback_enabled", False)):
+        return False
+    max_request_count = int(settings.get(f"{method_prefix}_low_parallelism_linear_fallback_max_request_count", 0) or 0)
+    max_worker_count = int(settings.get(f"{method_prefix}_low_parallelism_linear_fallback_max_worker_count", 0) or 0)
+    return (
+        (max_request_count > 0 and int(request_count) <= max_request_count)
+        or (max_worker_count > 0 and int(worker_count) <= max_worker_count)
+    )
+
+
 def _settings(args: argparse.Namespace, config: dict[str, Any]) -> dict[str, Any]:
     """合并 YAML 和 CLI 参数；CLI 非空值覆盖 YAML。"""
     run_id = _value(args.run_id, config, ("run", "id"), "3090_a100_specedge_smoke")
+    output_dir = _value(args.output_dir, config, ("run", "output_dir"), f"experiments/{run_id}")
+    target_session_namespace = get_in(config, ("run", "target_session_namespace"), None)
+    if target_session_namespace is None:
+        target_session_namespace = f"{Path(output_dir).resolve()}:{run_id}:{perf_counter_ns()}"
     target_urls = _target_urls(args, config)
+    target_linear_verify_backend = _value(
+        getattr(args, "target_linear_verify_backend", None),
+        config,
+        ("target", "linear_verify_backend"),
+        None,
+    )
+    if target_linear_verify_backend is not None:
+        target_linear_verify_backend = str(target_linear_verify_backend)
+    dip_sd_linear_verify_backend = get_in(config, ("dip_sd", "linear_verify_backend"), None)
+    if dip_sd_linear_verify_backend is not None:
+        dip_sd_linear_verify_backend = str(dip_sd_linear_verify_backend)
+    target_linear_batch_session_max_group_size = _value(
+        getattr(args, "target_linear_batch_session_max_group_size", None),
+        config,
+        ("target", "linear_batch_session_max_group_size"),
+        None,
+    )
+    if target_linear_batch_session_max_group_size is not None:
+        target_linear_batch_session_max_group_size = int(target_linear_batch_session_max_group_size)
+    target_tree_verify_mode = _value(
+        getattr(args, "target_tree_verify_mode", None),
+        config,
+        ("target", "tree_verify_mode"),
+        None,
+    )
+    if target_tree_verify_mode is not None:
+        target_tree_verify_mode = str(target_tree_verify_mode)
     raw_workers = get_in(config, ("draft", "workers"), []) or []
     worker_count = len(raw_workers) if raw_workers else max(1, int(_value(args.draft_worker_count, config, ("draft", "worker_count"), 1)))
     sled_strict = bool(get_in(config, ("sled", "strict"), False))
@@ -532,6 +525,7 @@ def _settings(args: argparse.Namespace, config: dict[str, Any]) -> dict[str, Any
     base_dip_sd_verify_beta = float(get_in(config, ("dip_sd", "verify_beta"), 95.1074))
     return {
         "run_id": run_id,
+        "target_session_namespace": str(target_session_namespace),
         "draft_model_path": _value(
             args.draft_model_path,
             config,
@@ -547,11 +541,24 @@ def _settings(args: argparse.Namespace, config: dict[str, Any]) -> dict[str, Any
         "target_required_replicas": int(
             _value(args.target_required_replicas, config, ("target", "required_replicas"), len(target_urls)) or 0
         ),
+        "target_linear_verify_backend": target_linear_verify_backend,
+        "target_only_baseline": str(
+            get_in(config, ("target", "target_only_baseline"), "target_only_kv_decode")
+            or "target_only_kv_decode"
+        ),
+        "dip_sd_linear_verify_backend": dip_sd_linear_verify_backend,
+        "target_linear_batch_session_max_group_size": target_linear_batch_session_max_group_size,
+        "target_tree_verify_mode": target_tree_verify_mode,
+        "reset_target_cache_between_methods": bool(
+            getattr(args, "reset_target_cache_between_methods", False)
+            or get_in(config, ("target", "reset_cache_between_methods"), False)
+        ),
         "prompt": _value(args.prompt, config, ("data", "prompt"), "介绍一下 speculative decoding"),
         "prompts_file": _value(args.prompts_file, config, ("data", "sample_prompts"), None),
         "sample_count": int(_value(args.sample_count, config, ("data", "sample_count"), 8)),
         "use_sample_prompts": bool(args.use_sample_prompts or get_in(config, ("data", "use_sample_prompts"), False)),
         "max_new_tokens": int(_value(args.max_new_tokens, config, ("generation", "max_new_tokens"), 16)),
+        "decoding": _decoding_settings(config),
         "draft_tokens": int(_value(args.draft_tokens, config, ("linear", "draft_tokens"), 4)),
         "tree_max_depth": int(_value(args.tree_max_depth, config, ("tree", "max_depth"), 2)),
         "tree_branch_width": int(_value(args.tree_branch_width, config, ("tree", "branch_width"), 2)),
@@ -561,20 +568,112 @@ def _settings(args: argparse.Namespace, config: dict[str, Any]) -> dict[str, Any
         "pipeline_max_depth": int(get_in(config, ("pipeline", "max_depth"), 8)),
         "pipeline_proactive_depth": int(get_in(config, ("pipeline", "proactive_depth"), 2)),
         "specedge_official": bool(get_in(config, ("specedge", "official"), True)),
+        "specedge_force_root_guard": bool(get_in(config, ("specedge", "force_root_guard"), False)),
+        "specedge_guard_tree_root_mismatch": bool(
+            get_in(config, ("specedge", "guard_tree_root_mismatch"), False)
+        ),
+        "specedge_root_guard_substitute_only": bool(
+            get_in(config, ("specedge", "root_guard_substitute_only"), False)
+        ),
+        "specedge_force_tree_choice_guard": bool(get_in(config, ("specedge", "force_tree_choice_guard"), False)),
+        "specedge_proactive_force_root_guard": bool(
+            get_in(config, ("specedge", "proactive_force_root_guard"), False)
+        ),
+        "specedge_proactive_force_tree_choice_guard": bool(
+            get_in(config, ("specedge", "proactive_force_tree_choice_guard"), False)
+        ),
+        "specedge_repair_tree_path_choices": bool(
+            get_in(config, ("specedge", "repair_tree_path_choices"), False)
+        ),
+        "specedge_repair_tree_branch_choices": bool(
+            get_in(config, ("specedge", "repair_tree_branch_choices"), False)
+        ),
+        "specedge_repair_tree_mismatch_choices": bool(
+            get_in(config, ("specedge", "repair_tree_mismatch_choices"), False)
+        ),
+        "specedge_repair_tree_single_child_choices": bool(
+            get_in(config, ("specedge", "repair_tree_single_child_choices"), False)
+        ),
+        "specedge_repair_tree_leaf_bonus_choices": bool(
+            get_in(config, ("specedge", "repair_tree_leaf_bonus_choices"), False)
+        ),
+        "specedge_repair_tree_path_include_root": bool(
+            get_in(config, ("specedge", "repair_tree_path_include_root"), False)
+        ),
+        "specedge_proactive_enabled": bool(get_in(config, ("specedge", "proactive", "enabled"), True)),
+        "specedge_low_parallelism_linear_fallback_enabled": bool(
+            get_in(config, ("specedge", "low_parallelism_linear_fallback", "enabled"), False)
+        ),
+        "specedge_low_parallelism_linear_fallback_max_request_count": int(
+            get_in(config, ("specedge", "low_parallelism_linear_fallback", "max_request_count"), 0) or 0
+        ),
+        "specedge_low_parallelism_linear_fallback_max_worker_count": int(
+            get_in(config, ("specedge", "low_parallelism_linear_fallback", "max_worker_count"), 0) or 0
+        ),
         "dip_sd_solver": str(get_in(config, ("dip_sd", "solver"), "enumerate")),
-        "dip_sd_min_batch_count": int(get_in(config, ("dip_sd", "min_batch_count"), 2) or 2),
-        "dip_sd_max_batch_count": int(get_in(config, ("dip_sd", "max_batch_count"), 0) or 0) or None,
+        "dip_sd_min_batch_count": int(
+            _value(getattr(args, "dip_sd_min_batch_count", None), config, ("dip_sd", "min_batch_count"), 2) or 2
+        ),
+        "dip_sd_max_batch_count": int(
+            _value(getattr(args, "dip_sd_max_batch_count", None), config, ("dip_sd", "max_batch_count"), 0) or 0
+        )
+        or None,
         "dip_sd_single_batch_small_request_threshold": int(
             get_in(config, ("dip_sd", "single_batch_small_request_threshold"), 2) or 0
         ),
-        "dip_sd_initial_draft_length": int(get_in(config, ("dip_sd", "initial_draft_length"), 7) or 7),
-        "dip_sd_max_draft_length": int(get_in(config, ("dip_sd", "max_draft_length"), get_in(config, ("tree", "max_depth"), 8)) or 8),
+        "dip_sd_initial_draft_length": int(
+            _value(getattr(args, "dip_sd_initial_draft_length", None), config, ("dip_sd", "initial_draft_length"), 7) or 7
+        ),
+        "dip_sd_max_draft_length": int(
+            _value(
+                getattr(args, "dip_sd_max_draft_length", None),
+                config,
+                ("dip_sd", "max_draft_length"),
+                get_in(config, ("tree", "max_depth"), 8),
+            )
+            or 8
+        ),
         "sled_batch_size": int(get_in(config, ("sled", "batch_size"), get_in(config, ("pipeline", "batch_size"), 0)) or 0),
         "sled_max_speculation_tokens": int(get_in(config, ("sled", "max_speculation_tokens"), get_in(config, ("tree", "max_depth"), 2))),
+        "sled_adaptive_max_speculation_enabled": bool(
+            get_in(config, ("sled", "adaptive_max_speculation", "enabled"), False)
+        ),
+        "sled_adaptive_max_speculation_tokens": int(
+            get_in(config, ("sled", "adaptive_max_speculation", "tokens"), get_in(config, ("sled", "max_speculation_tokens"), get_in(config, ("tree", "max_depth"), 2)))
+        ),
+        "sled_adaptive_min_request_count": int(
+            get_in(config, ("sled", "adaptive_max_speculation", "min_request_count"), 2) or 2
+        ),
+        "sled_adaptive_min_worker_count": int(
+            get_in(config, ("sled", "adaptive_max_speculation", "min_worker_count"), 2) or 2
+        ),
         "sled_confidence_threshold": float(
             _value(args.sled_confidence_threshold, config, ("sled", "confidence_threshold"), 0.5)
         ),
+        "sled_adaptive_confidence_threshold_enabled": bool(
+            get_in(config, ("sled", "adaptive_confidence_threshold", "enabled"), False)
+        ),
+        "sled_adaptive_confidence_threshold": float(
+            get_in(
+                config,
+                ("sled", "adaptive_confidence_threshold", "threshold"),
+                _value(args.sled_confidence_threshold, config, ("sled", "confidence_threshold"), 0.5),
+            )
+        ),
+        "sled_adaptive_confidence_max_request_count": int(
+            get_in(config, ("sled", "adaptive_confidence_threshold", "max_request_count"), 0) or 0
+        ),
+        "sled_adaptive_confidence_min_worker_count": int(
+            get_in(config, ("sled", "adaptive_confidence_threshold", "min_worker_count"), 2) or 2
+        ),
+        "sled_adaptive_confidence_include_single_request": bool(
+            get_in(config, ("sled", "adaptive_confidence_threshold", "include_single_request"), True)
+        ),
+        "sled_allow_bonus": bool(get_in(config, ("sled", "allow_bonus"), True)),
         "sled_async_proactive_tokens": int(get_in(config, ("sled", "async", "proactive_tokens"), get_in(config, ("sled", "max_speculation_tokens"), 2))),
+        "sled_async_skip_proactive_after_confidence_stop": bool(
+            get_in(config, ("sled", "async", "skip_after_confidence_stop"), False)
+        ),
         "sled_verify_timeout_ms": get_in(config, ("sled", "timeout_ms"), get_in(config, ("sled", "verify_timeout_ms"), None)),
         "sled_retry_count": int(get_in(config, ("sled", "retry_count"), 0) or 0),
         "sled_fallback_failure_threshold": int(get_in(config, ("sled", "fallback_failure_threshold"), 0) or 0),
@@ -582,6 +681,21 @@ def _settings(args: argparse.Namespace, config: dict[str, Any]) -> dict[str, Any
         "sled_strict": sled_strict,
         "sled_static_queue_enabled": bool(
             get_in(config, ("sled", "static_queue", "enabled"), True if sled_strict else False)
+        ),
+        "sled_online_queue_enabled": bool(get_in(config, ("sled", "online_queue", "enabled"), False)),
+        "sled_online_queue_min_request_count": int(
+            get_in(config, ("sled", "online_queue", "min_request_count"), 0) or 0
+        ),
+        "sled_online_queue_min_worker_count": int(
+            get_in(config, ("sled", "online_queue", "min_worker_count"), 0) or 0
+        ),
+        "sled_online_queue_max_worker_count": int(
+            get_in(config, ("sled", "online_queue", "max_worker_count"), 0) or 0
+        ),
+        "sled_online_queue_batch_size": get_in(config, ("sled", "online_queue", "batch_size"), None),
+        "sled_online_queue_max_wait_ms": get_in(config, ("sled", "online_queue", "max_wait_ms"), None),
+        "sled_online_queue_eager_proactive_enabled": bool(
+            get_in(config, ("sled", "online_queue", "eager_proactive"), True)
         ),
         "sled_queue_max_wait_ms": get_in(config, ("sled", "static_queue", "max_wait_ms"), None),
         "sled_queue_pad_to_max_length": bool(get_in(config, ("sled", "static_queue", "pad_to_max_length"), True)),
@@ -619,7 +733,9 @@ def _settings(args: argparse.Namespace, config: dict[str, Any]) -> dict[str, Any
         "dip_sd_adaptive_draft_length_enabled": bool(
             get_in(config, ("dip_sd", "adaptive_draft_length_enabled"), True)
         ),
-        "dip_sd_min_draft_length": int(get_in(config, ("dip_sd", "min_draft_length"), 1) or 1),
+        "dip_sd_min_draft_length": int(
+            _value(getattr(args, "dip_sd_min_draft_length", None), config, ("dip_sd", "min_draft_length"), 1) or 1
+        ),
         "dip_sd_adaptive_length_target_acceptance": float(
             get_in(config, ("dip_sd", "adaptive_length_target_acceptance"), 0.78) or 0.78
         ),
@@ -642,15 +758,38 @@ def _settings(args: argparse.Namespace, config: dict[str, Any]) -> dict[str, Any
         "dip_sd_prefetch_acceptance_lookahead_tokens": int(
             get_in(config, ("dip_sd", "prefetch_acceptance_lookahead_tokens"), 1) or 0
         ),
-        "dip_sd_prefetch_min_tokens": int(get_in(config, ("dip_sd", "prefetch_min_tokens"), 1) or 1),
-        "dip_sd_prefetch_max_tokens": int(get_in(config, ("dip_sd", "prefetch_max_tokens"), 0) or 0),
+        "dip_sd_prefetch_min_tokens": int(
+            _value(getattr(args, "dip_sd_prefetch_min_tokens", None), config, ("dip_sd", "prefetch_min_tokens"), 1) or 1
+        ),
+        "dip_sd_prefetch_max_tokens": int(
+            _value(getattr(args, "dip_sd_prefetch_max_tokens", None), config, ("dip_sd", "prefetch_max_tokens"), 0) or 0
+        ),
         "dip_sd_prefetch_use_source_budget_floor": bool(
-            get_in(config, ("dip_sd", "prefetch_use_source_budget_floor"), False)
+            getattr(args, "dip_sd_prefetch_use_source_budget_floor", False)
+            or get_in(config, ("dip_sd", "prefetch_use_source_budget_floor"), False)
+        ),
+        "dip_sd_prefetch_allow_short_reuse": bool(
+            get_in(config, ("dip_sd", "prefetch_allow_short_reuse"), True)
+        ),
+        "dip_sd_prefetch_min_planned_batch_count": int(
+            get_in(config, ("dip_sd", "prefetch_min_planned_batch_count"), 1) or 1
+        ),
+        "dip_sd_prefetch_min_worker_count": int(
+            get_in(config, ("dip_sd", "prefetch_min_worker_count"), 1) or 1
         ),
         "dip_sd_no_online_solver": bool(get_in(config, ("dip_sd", "no_online_solver"), False)),
         "dip_sd_no_online_solver_fallback": str(get_in(config, ("dip_sd", "no_online_solver_fallback"), "error")),
         "dip_sd_offline_plan_table": dip_sd_offline_plan_table,
+        "dip_sd_offline_plan_table_prefer": bool(
+            get_in(config, ("dip_sd", "offline_plan_table_prefer"), False)
+        ),
         "dip_sd_offline_plan_prefix_bucket": int(get_in(config, ("dip_sd", "offline_plan_prefix_bucket"), 32) or 0),
+        "dip_sd_offline_plan_cell_scope_enabled": bool(
+            get_in(config, ("dip_sd", "offline_plan_cell_scope_enabled"), False)
+        ),
+        "dip_sd_offline_plan_cell_scope_allow_default": bool(
+            get_in(config, ("dip_sd", "offline_plan_cell_scope_allow_default"), False)
+        ),
         "dip_sd_acceptance_feedback_enabled": bool(
             get_in(config, ("dip_sd", "acceptance_feedback_enabled"), True)
         ),
@@ -669,6 +808,24 @@ def _settings(args: argparse.Namespace, config: dict[str, Any]) -> dict[str, Any
         "dip_sd_calibration_enabled": dip_sd_calibration_enabled,
         "dip_sd_calibration_applied": bool(dip_sd_calibration_overrides),
         "dip_sd_calibration_overrides": dict(dip_sd_calibration_overrides),
+        "dip_sd_low_parallelism_linear_fallback_enabled": bool(
+            get_in(config, ("dip_sd", "low_parallelism_linear_fallback", "enabled"), False)
+        ),
+        "dip_sd_low_parallelism_linear_fallback_max_request_count": int(
+            get_in(config, ("dip_sd", "low_parallelism_linear_fallback", "max_request_count"), 0) or 0
+        ),
+        "dip_sd_low_parallelism_linear_fallback_max_worker_count": int(
+            get_in(config, ("dip_sd", "low_parallelism_linear_fallback", "max_worker_count"), 0) or 0
+        ),
+        "sled_low_parallelism_linear_fallback_enabled": bool(
+            get_in(config, ("sled", "low_parallelism_linear_fallback", "enabled"), False)
+        ),
+        "sled_low_parallelism_linear_fallback_max_request_count": int(
+            get_in(config, ("sled", "low_parallelism_linear_fallback", "max_request_count"), 0) or 0
+        ),
+        "sled_low_parallelism_linear_fallback_max_worker_count": int(
+            get_in(config, ("sled", "low_parallelism_linear_fallback", "max_worker_count"), 0) or 0
+        ),
         "device": _value(args.device, config, ("draft", "device"), "cuda:0"),
         "torch_dtype": _value(args.torch_dtype, config, ("draft", "torch_dtype"), "fp16"),
         "device_map": _value(args.device_map, config, ("draft", "device_map"), None),
@@ -680,8 +837,8 @@ def _settings(args: argparse.Namespace, config: dict[str, Any]) -> dict[str, Any
         "draft_workers": raw_workers,
         "draft_registry_audit": dict(get_in(config, ("draft", "audit"), {}) or {}),
         "allow_backend_fallback": not bool(args.no_backend_fallback or get_in(config, ("draft", "disable_backend_fallback"), False)),
-        "methods": _value(args.methods, config, ("run", "methods"), ["target_only", "linear", "tree"]),
-        "output_dir": _value(args.output_dir, config, ("run", "output_dir"), f"experiments/{run_id}"),
+        "methods": _value(args.methods, config, ("run", "methods"), list(FOUR_METHODS)),
+        "output_dir": output_dir,
         "plot_formats": tuple(
             part.strip()
             for part in str(_value(args.plot_formats, config, ("plots", "formats"), "png,svg")).split(",")
@@ -707,6 +864,11 @@ def _settings(args: argparse.Namespace, config: dict[str, Any]) -> dict[str, Any
             get_in(config, ("draft", "warmup", "max_budget"), get_in(config, ("tree", "max_budget"), 2))
         ),
         "draft_warmup_parallelism": int(get_in(config, ("draft", "warmup", "parallelism"), 0) or 0),
+        "draft_warmup_types": (
+            None
+            if get_in(config, ("draft", "warmup", "types"), None) is None
+            else [str(item) for item in as_list(get_in(config, ("draft", "warmup", "types"), []), item_type=str)]
+        ),
     }
 
 
@@ -810,6 +972,21 @@ def _audit_draft_registry(settings: dict[str, Any], draft_registry: DraftWorkerR
     }
 
 
+def _decoding_settings(config: dict[str, Any]) -> dict[str, Any]:
+    decoding = {
+        **dict(get_in(config, ("decoding",), {}) or {}),
+        **dict(get_in(config, ("generation", "decoding"), {}) or {}),
+    }
+    mode = get_in(config, ("generation", "decoding_mode"), get_in(config, ("decoding_mode",), None))
+    if mode is not None and "mode" not in decoding:
+        decoding["mode"] = mode
+    for key in ("temperature", "top_p", "top_k", "seed"):
+        value = get_in(config, ("generation", key), get_in(config, (key,), None))
+        if value is not None and key not in decoding:
+            decoding[key] = value
+    return {key: value for key, value in decoding.items() if value is not None}
+
+
 def _value(cli_value: Any, config: dict[str, Any], path: tuple[str, ...], default: Any) -> Any:
     """CLI 非空值优先，否则读配置，最后使用默认。"""
     return cli_value if cli_value is not None else get_in(config, path, default)
@@ -844,11 +1021,19 @@ def _dip_sd_offline_plan_table_config(config: dict[str, Any], *, config_path: st
     table_file = get_in(config, ("dip_sd", "offline_plan_table_file"), None)
     if table_file is None:
         table_file = get_in(config, ("dip_sd", "offline_plan_table_path"), None)
+    table_files = get_in(config, ("dip_sd", "offline_plan_table_files"), None)
+    if table_files is None:
+        table_files = get_in(config, ("dip_sd", "offline_plan_table_paths"), None)
 
     loaded: dict[str, Any] = {}
+    for path in as_list(table_files, item_type=str):
+        if not str(path).strip():
+            continue
+        resolved = _resolve_profile_path(path, config_path)
+        loaded = _merge_dip_sd_offline_plan_tables(loaded, load_config(resolved))
     if table_file:
         resolved = _resolve_profile_path(table_file, config_path)
-        loaded = load_config(resolved)
+        loaded = _merge_dip_sd_offline_plan_tables(loaded, load_config(resolved))
 
     inline_table: dict[str, Any] = {}
     if inline:
@@ -878,18 +1063,85 @@ def _merge_dip_sd_offline_plan_tables(base: dict[str, Any], override: dict[str, 
                 if key not in {"version", "entries"}
             }
         if override_entries:
-            entries.update(dict(override_entries))
+            for shape_key, entry in override_entries.items():
+                if not isinstance(entry, dict):
+                    entries[str(shape_key)] = entry
+                    continue
+                _merge_dip_sd_offline_entry(entries, str(shape_key), entry)
         elif _looks_like_dip_sd_offline_entry(override):
-            entries["default"] = {
+            _merge_dip_sd_offline_entry(entries, "default", {
                 key: value
                 for key, value in override.items()
                 if key not in {"version", "entries"}
-            }
+            })
         merged.update({key: value for key, value in override.items() if key != "entries"})
         merged["entries"] = entries
         return merged
     merged.update(override)
     return merged
+
+
+def _merge_dip_sd_offline_entry(entries: dict[str, Any], shape_key: str, candidate: dict[str, Any]) -> None:
+    existing = entries.get(shape_key)
+    if not isinstance(existing, dict):
+        entries[shape_key] = dict(candidate)
+        return
+    combined_round_ids = _sorted_ints(
+        [
+            *as_list(existing.get("observed_round_ids")),
+            *as_list(candidate.get("observed_round_ids")),
+        ]
+    )
+    combined_source_run_ids = sorted(
+        _dip_sd_offline_entry_source_runs(existing) | _dip_sd_offline_entry_source_runs(candidate)
+    )
+    winner = dict(candidate) if _dip_sd_offline_entry_rank(candidate) > _dip_sd_offline_entry_rank(existing) else dict(existing)
+    if combined_round_ids:
+        winner["observed_round_ids"] = combined_round_ids
+    if combined_source_run_ids:
+        winner["source_run_ids"] = combined_source_run_ids
+    entries[shape_key] = winner
+
+
+def _dip_sd_offline_entry_rank(entry: dict[str, Any]) -> tuple[float, float, int, int, int]:
+    paper_complete = 1 if entry.get("paper_solver_complete") else 0
+    backend = str(entry.get("solver_backend_name") or "")
+    solver_mode = str(entry.get("solver_mode") or "")
+    solver_quality = 1 if backend == "offline_plan_table" or solver_mode == "offline_table" else 0
+    try:
+        throughput = float(entry.get("estimated_throughput_tokens_per_s") or 0.0)
+    except (TypeError, ValueError):
+        throughput = 0.0
+    try:
+        pipeline_span = float(entry.get("estimated_pipeline_span_ms") or 0.0)
+    except (TypeError, ValueError):
+        pipeline_span = 0.0
+    try:
+        planned_batches = int(entry.get("solver_planned_batch_count") or 0)
+    except (TypeError, ValueError):
+        planned_batches = 0
+    return throughput, -pipeline_span, paper_complete, solver_quality, -planned_batches
+
+
+def _dip_sd_offline_entry_source_runs(entry: dict[str, Any]) -> set[str]:
+    raw = entry.get("source_run_ids")
+    if isinstance(raw, list):
+        return {str(item) for item in raw if str(item)}
+    raw_single = entry.get("source_run_id")
+    return {str(raw_single)} if raw_single else set()
+
+
+def _sorted_ints(raw: Any) -> list[int]:
+    if raw is None:
+        return []
+    values = raw if isinstance(raw, list) else [raw]
+    result: set[int] = set()
+    for value in values:
+        try:
+            result.add(int(value))
+        except (TypeError, ValueError):
+            continue
+    return sorted(result)
 
 
 def _looks_like_dip_sd_offline_entry(value: dict[str, Any]) -> bool:
@@ -921,7 +1173,7 @@ def _warm_draft_registry(
     recorder: TimingRecorder,
 ) -> list[PhaseEvent]:
     """Warm draft workers before method timing starts, recording setup events."""
-    draft_types = _warmup_draft_types(methods)
+    draft_types = _warmup_draft_types(methods, settings=settings)
     if not settings.get("draft_warmup_enabled", True) or not draft_types:
         return []
     prefix_ids = _warmup_prefix_ids(prompts)
@@ -948,7 +1200,7 @@ def _warm_draft_registry(
         tasks = [
             (draft_type, worker_id, runner)
             for draft_type in draft_types
-            for worker_id, runner in draft_registry.runners_for(draft_type).items()
+            for worker_id, runner in draft_registry.runners_for(_warmup_runner_type(draft_type)).items()
         ]
         warmup_results = _run_draft_warmup_tasks(
             settings=settings,
@@ -1000,14 +1252,29 @@ def _warm_draft_registry(
     return [aggregate_event, *warmup_events]
 
 
-def _warmup_draft_types(methods: list[str]) -> list[str]:
+def _warmup_draft_types(methods: list[str], *, settings: dict[str, Any]) -> list[str]:
+    configured = settings.get("draft_warmup_types")
+    if configured is not None:
+        return [str(draft_type) for draft_type in configured]
+
     method_set = {str(method) for method in methods}
     draft_types: list[str] = []
-    if method_set & {"linear", "dip_sd", "sled", "sled_async"}:
-        draft_types.append("greedy")
-    if method_set & {"tree", "tree_stop_wait", "specedge_pipeline"}:
-        draft_types.append("tree")
+
+    def add_draft_type(draft_type: str) -> None:
+        if draft_type not in draft_types:
+            draft_types.append(draft_type)
+
+    if method_set & {"dip_sd", "sled_async"}:
+        add_draft_type("greedy")
+    if "specedge_pipeline" in method_set:
+        add_draft_type("official_tree" if settings.get("specedge_official", True) else "tree")
     return draft_types
+
+
+def _warmup_runner_type(draft_type: str) -> str:
+    if draft_type == "official_tree":
+        return "tree"
+    return draft_type
 
 
 def _warmup_prefix_ids(prompts: list[PromptSpec]) -> list[int]:
@@ -1034,6 +1301,45 @@ def _run_draft_warmup(settings: dict[str, Any], runner: Any, draft_type: str, pr
             max_nodes=max(1, int(settings["draft_warmup_max_budget"])),
             request_id="setup-warmup",
             metadata={"setup_warmup": True},
+        )
+        tree = getattr(generation, "tree", None)
+        return len(getattr(tree, "nodes", []) or [])
+    if draft_type == "official_tree":
+        batch_generator = getattr(runner, "generate_tree_batch", None)
+        if callable(batch_generator):
+            runner_id = str(
+                getattr(runner, "runner_id", None)
+                or getattr(getattr(runner, "model", None), "runner_id", "setup-warmup")
+            )
+            generations = batch_generator(
+                [
+                    {
+                        "prefix_ids": list(prefix_ids),
+                        "max_depth": max(1, int(settings["draft_warmup_tree_depth"])),
+                        "max_branches": max(1, int(settings["draft_warmup_branch_width"])),
+                        "max_nodes": max(1, int(settings["draft_warmup_max_budget"])),
+                        "draft_batch_index": 0,
+                        "request_id": "setup-warmup",
+                        "runner_id": runner_id,
+                        "metadata": {
+                            "setup_warmup": True,
+                            "runner_id": runner_id,
+                            "official_specedge_state": True,
+                            "official_batch_tree": True,
+                            "official_draft_batch_index": 0,
+                        },
+                    }
+                ]
+            )
+            tree = getattr(generations[0], "tree", None) if generations else None
+            return len(getattr(tree, "nodes", []) or [])
+        generation = runner.generate_tree(
+            prefix_ids=list(prefix_ids),
+            max_depth=max(1, int(settings["draft_warmup_tree_depth"])),
+            max_branches=max(1, int(settings["draft_warmup_branch_width"])),
+            max_nodes=max(1, int(settings["draft_warmup_max_budget"])),
+            request_id="setup-warmup",
+            metadata={"setup_warmup": True, "official_specedge_state": True, "official_batch_tree": True},
         )
         tree = getattr(generation, "tree", None)
         return len(getattr(tree, "nodes", []) or [])
@@ -1170,6 +1476,7 @@ def _run_target_only(
     logger = EventLogger(events=list(setup_events))
     client = HttpGreedyGeneratorClient(base_url=settings["target_url"])
     request_results: list[RuntimeRequestResult] = []
+    batch_start_ns = recorder.clock()
     for prompt in prompts:
         with recorder.span(
             phase="target.generate_total",
@@ -1185,8 +1492,12 @@ def _run_target_only(
                 prefix_ids=prompt.prompt_ids,
                 max_new_tokens=settings["max_new_tokens"],
                 eos_token_ids=eos_token_ids,
-                metadata={"batch_id": f"{settings['run_id']}:target_only"},
+                metadata={
+                    "batch_id": f"{settings['run_id']}:target_only",
+                    "target_only_baseline": settings["target_only_baseline"],
+                },
             )
+            _validate_target_only_backend(settings, response)
         logger.record(
             event_from_span(
                 span,
@@ -1205,6 +1516,8 @@ def _run_target_only(
                 output_token_ids=list(response.generated_tokens),
                 proposals=["target_only"],
                 stop_reason=response.stop_reason,
+                start_ns=batch_start_ns,
+                end_ns=span.end_ns,
             )
         )
     return RuntimeRunResult(
@@ -1256,8 +1569,20 @@ def _run_runtime_method(
         context=RuntimeContext(
             run_config={
                 "method": method,
+                "run_id": f"{settings['run_id']}:{method}",
+                "target_session_run_id": f"{settings['target_session_namespace']}:{method}",
+                "target_linear_verify_backend": method_config.get(
+                    "target_linear_verify_backend",
+                    settings["target_linear_verify_backend"],
+                ),
+                "target_linear_batch_session_max_group_size": settings[
+                    "target_linear_batch_session_max_group_size"
+                ],
+                "decoding": dict(settings.get("decoding") or {}),
                 "eos_token_ids": eos_token_ids,
                 "draft_worker_count": len(draft_runners),
+                "initial_request_count": len(sessions),
+                "initial_draft_worker_count": len(draft_runners),
             },
             method_config=method_config,
             backend_info={
@@ -1268,6 +1593,38 @@ def _run_runtime_method(
     )
     result.events.events[0:0] = list(setup_events)
     return result
+
+
+def _run_low_parallelism_linear_fallback_method(
+    *,
+    settings: dict[str, Any],
+    method: str,
+    prompts: list[PromptSpec],
+    eos_token_ids: list[int],
+    setup_events: list[PhaseEvent],
+    draft_runners: dict[str, Any],
+    verifier: Any,
+    max_tokens: int,
+) -> RuntimeRunResult:
+    return _run_runtime_method(
+        settings=settings,
+        method=method,
+        prompts=prompts,
+        eos_token_ids=eos_token_ids,
+        setup_events=setup_events,
+        draft_runners=draft_runners,
+        candidate_strategy=LinearCandidateStrategy(proposal_prefix=f"{method}-lowp-linear"),
+        acceptance_policy=_linear_acceptance_policy(settings),
+        verifier=verifier,
+        budget=DraftBudget(max_tokens=max(1, int(max_tokens)), max_branches=1),
+        method_config={
+            "max_budget": max(1, int(max_tokens)),
+            "max_branch_width": 1,
+            "linear_fallback_tokens": max(1, int(max_tokens)),
+            "low_parallelism_linear_fallback": True,
+            "fallback_source_method": method,
+        },
+    )
 
 
 def _run_distributed_pipeline_method(
@@ -1313,8 +1670,20 @@ def _run_distributed_pipeline_method(
         context=RuntimeContext(
             run_config={
                 "method": method,
+                "run_id": f"{settings['run_id']}:{method}",
+                "target_session_run_id": f"{settings['target_session_namespace']}:{method}",
+                "target_linear_verify_backend": method_config.get(
+                    "target_linear_verify_backend",
+                    settings["target_linear_verify_backend"],
+                ),
+                "target_linear_batch_session_max_group_size": settings[
+                    "target_linear_batch_session_max_group_size"
+                ],
+                "decoding": dict(settings.get("decoding") or {}),
                 "eos_token_ids": eos_token_ids,
                 "draft_worker_count": len(draft_runners),
+                "initial_request_count": len(sessions),
+                "initial_draft_worker_count": len(draft_runners),
             },
             method_config=method_config,
             backend_info={
@@ -1325,6 +1694,95 @@ def _run_distributed_pipeline_method(
     )
     result.events.events[0:0] = list(setup_events)
     return result
+
+
+def _dip_sd_method_config(settings: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "max_budget": settings["tree_max_budget"],
+        "max_branch_width": 1,
+        "dip_sd_solver": settings["dip_sd_solver"],
+        "target_linear_verify_backend": settings["dip_sd_linear_verify_backend"]
+        or settings["target_linear_verify_backend"],
+        "dip_sd_min_batch_count": settings["dip_sd_min_batch_count"],
+        "dip_sd_max_batch_count": settings["dip_sd_max_batch_count"],
+        "dip_sd_single_batch_small_request_threshold": settings[
+            "dip_sd_single_batch_small_request_threshold"
+        ],
+        "dip_sd_initial_draft_length": settings["dip_sd_initial_draft_length"],
+        "dip_sd_max_draft_length": settings["dip_sd_max_draft_length"],
+        "dip_sd_alpha": settings["dip_sd_alpha"],
+        "dip_sd_acceptance": settings["dip_sd_acceptance"],
+        "dip_sd_comm_latency_ms": settings["dip_sd_comm_latency_ms"],
+        "dip_sd_draft_c": settings["dip_sd_draft_c"],
+        "dip_sd_draft_beta": settings["dip_sd_draft_beta"],
+        "dip_sd_verify_c": settings["dip_sd_verify_c"],
+        "dip_sd_verify_beta": settings["dip_sd_verify_beta"],
+        "dip_sd_memory_cap_bytes": settings["dip_sd_memory_cap_bytes"],
+        "dip_sd_plan_cache_enabled": settings["dip_sd_plan_cache_enabled"],
+        "dip_sd_steady_state_enabled": settings["dip_sd_steady_state_enabled"],
+        "dip_sd_worker_assignment_strategy": settings["dip_sd_worker_assignment_strategy"],
+        "dip_sd_prefetch_sticky_worker_enabled": settings[
+            "dip_sd_prefetch_sticky_worker_enabled"
+        ],
+        "dip_sd_use_measured_worker_latency": settings["dip_sd_use_measured_worker_latency"],
+        "dip_sd_adaptive_draft_length_enabled": settings["dip_sd_adaptive_draft_length_enabled"],
+        "dip_sd_min_draft_length": settings["dip_sd_min_draft_length"],
+        "dip_sd_adaptive_length_target_acceptance": settings[
+            "dip_sd_adaptive_length_target_acceptance"
+        ],
+        "dip_sd_adaptive_length_min_factor": settings[
+            "dip_sd_adaptive_length_min_factor"
+        ],
+        "dip_sd_ready_aware_rebatch_enabled": settings["dip_sd_ready_aware_rebatch_enabled"],
+        "dip_sd_ready_aware_rebatch_min_spread_ms": settings[
+            "dip_sd_ready_aware_rebatch_min_spread_ms"
+        ],
+        "dip_sd_slow_worker_length_threshold": settings["dip_sd_slow_worker_length_threshold"],
+        "dip_sd_slow_worker_length_multiplier": settings["dip_sd_slow_worker_length_multiplier"],
+        "dip_sd_prefetch_adaptive_length_enabled": settings[
+            "dip_sd_prefetch_adaptive_length_enabled"
+        ],
+        "dip_sd_prefetch_acceptance_lookahead_tokens": settings[
+            "dip_sd_prefetch_acceptance_lookahead_tokens"
+        ],
+        "dip_sd_prefetch_min_tokens": settings["dip_sd_prefetch_min_tokens"],
+        "dip_sd_prefetch_max_tokens": settings["dip_sd_prefetch_max_tokens"],
+        "dip_sd_prefetch_use_source_budget_floor": settings[
+            "dip_sd_prefetch_use_source_budget_floor"
+        ],
+        "dip_sd_prefetch_allow_short_reuse": settings[
+            "dip_sd_prefetch_allow_short_reuse"
+        ],
+        "dip_sd_prefetch_min_planned_batch_count": settings[
+            "dip_sd_prefetch_min_planned_batch_count"
+        ],
+        "dip_sd_prefetch_min_worker_count": settings[
+            "dip_sd_prefetch_min_worker_count"
+        ],
+        "dip_sd_no_online_solver": settings["dip_sd_no_online_solver"],
+        "dip_sd_no_online_solver_fallback": settings["dip_sd_no_online_solver_fallback"],
+        "dip_sd_offline_plan_table": settings["dip_sd_offline_plan_table"],
+        "dip_sd_offline_plan_table_prefer": settings["dip_sd_offline_plan_table_prefer"],
+        "dip_sd_offline_plan_prefix_bucket": settings["dip_sd_offline_plan_prefix_bucket"],
+        "dip_sd_offline_plan_cell_scope_enabled": settings[
+            "dip_sd_offline_plan_cell_scope_enabled"
+        ],
+        "dip_sd_offline_plan_cell_scope_allow_default": settings[
+            "dip_sd_offline_plan_cell_scope_allow_default"
+        ],
+        "dip_sd_acceptance_feedback_enabled": settings["dip_sd_acceptance_feedback_enabled"],
+        "dip_sd_acceptance_feedback_min_draft_tokens": settings[
+            "dip_sd_acceptance_feedback_min_draft_tokens"
+        ],
+        "dip_sd_acceptance_feedback_prior_weight": settings[
+            "dip_sd_acceptance_feedback_prior_weight"
+        ],
+        "dip_sd_acceptance_cache_bucket": settings["dip_sd_acceptance_cache_bucket"],
+        "dip_sd_calibration_profile": settings["dip_sd_calibration_profile"],
+        "dip_sd_calibration_enabled": settings["dip_sd_calibration_enabled"],
+        "dip_sd_calibration_applied": settings["dip_sd_calibration_applied"],
+        "dip_sd_calibration_overrides": settings["dip_sd_calibration_overrides"],
+    }
 
 
 def _run_pipeline_method(
@@ -1397,9 +1855,19 @@ def _run_pipeline_method(
             default_max_budget=settings["tree_max_budget"],
         )
     )
+    requested_tree_verify_mode = method_config.get(
+        "target_tree_verify_mode",
+        settings.get("target_tree_verify_mode"),
+    )
+    target_tree_verify_mode = _resolve_target_tree_verify_mode(
+        requested_tree_verify_mode,
+        len(prompts),
+    )
     method_config = {
         **dict(method_config),
         "official_specedge_state": official_state is not None,
+        "target_tree_verify_mode": target_tree_verify_mode,
+        "target_tree_verify_mode_requested": requested_tree_verify_mode,
     }
     engine = AsyncPipelineRuntimeEngine(
         candidate_strategy=candidate_strategy,
@@ -1420,6 +1888,11 @@ def _run_pipeline_method(
         context=RuntimeContext(
             run_config={
                 "method": method,
+                "run_id": f"{settings['run_id']}:{method}",
+                "target_session_run_id": f"{settings['target_session_namespace']}:{method}",
+                "target_tree_verify_mode": target_tree_verify_mode,
+                "target_tree_verify_mode_requested": requested_tree_verify_mode,
+                "decoding": dict(settings.get("decoding") or {}),
                 "eos_token_ids": eos_token_ids,
                 "draft_worker_count": len(draft_runners),
             },
@@ -1464,13 +1937,36 @@ def _run_sled_async_method(
         "max_branch_width": 1,
         "sled_batch_size": settings["sled_batch_size"],
         "sled_confidence_threshold": settings["sled_confidence_threshold"],
+        "sled_adaptive_confidence_threshold_enabled": settings["sled_adaptive_confidence_threshold_enabled"],
+        "sled_adaptive_confidence_threshold": settings["sled_adaptive_confidence_threshold"],
+        "sled_adaptive_confidence_max_request_count": settings["sled_adaptive_confidence_max_request_count"],
+        "sled_adaptive_confidence_min_worker_count": settings["sled_adaptive_confidence_min_worker_count"],
+        "sled_adaptive_confidence_include_single_request": settings[
+            "sled_adaptive_confidence_include_single_request"
+        ],
+        "sled_adaptive_max_speculation_enabled": settings["sled_adaptive_max_speculation_enabled"],
+        "sled_adaptive_max_speculation_tokens": settings["sled_adaptive_max_speculation_tokens"],
+        "sled_adaptive_min_request_count": settings["sled_adaptive_min_request_count"],
+        "sled_adaptive_min_worker_count": settings["sled_adaptive_min_worker_count"],
         "sled_async_proactive_tokens": settings["sled_async_proactive_tokens"],
-        "sled_allow_bonus": False,
+        "sled_async_skip_proactive_after_confidence_stop": settings[
+            "sled_async_skip_proactive_after_confidence_stop"
+        ],
+        "sled_allow_bonus": settings["sled_allow_bonus"],
         "sled_verify_timeout_ms": settings["sled_verify_timeout_ms"],
         "sled_retry_count": settings["sled_retry_count"],
         "sled_fallback_failure_threshold": settings["sled_fallback_failure_threshold"],
         "sled_enable_fallback_release": settings["sled_enable_fallback_release"],
         "sled_static_queue_enabled": settings["sled_static_queue_enabled"],
+        "sled_online_queue_enabled": settings["sled_online_queue_enabled"],
+        "sled_online_queue_min_request_count": settings["sled_online_queue_min_request_count"],
+        "sled_online_queue_min_worker_count": settings["sled_online_queue_min_worker_count"],
+        "sled_online_queue_max_worker_count": settings["sled_online_queue_max_worker_count"],
+        "sled_online_queue_batch_size": settings["sled_online_queue_batch_size"],
+        "sled_online_queue_max_wait_ms": settings["sled_online_queue_max_wait_ms"],
+        "sled_online_queue_eager_proactive_enabled": settings[
+            "sled_online_queue_eager_proactive_enabled"
+        ],
         "sled_queue_max_wait_ms": settings["sled_queue_max_wait_ms"],
         "sled_queue_pad_to_max_length": settings["sled_queue_pad_to_max_length"],
         "sled_strict": settings["sled_strict"],
@@ -1488,7 +1984,7 @@ def _run_sled_async_method(
             proposal_prefix="sled-linear",
             confidence_threshold=settings["sled_confidence_threshold"],
         ),
-        acceptance_policy=GreedyPrefixAcceptancePolicy(),
+        acceptance_policy=_linear_acceptance_policy(settings),
         scheduler=RoundRobinRequestScheduler(default_budget=budget),
         verifier=verifier,
         proactive_policy=SLEDAsyncDraftPolicy(
@@ -1506,6 +2002,13 @@ def _run_sled_async_method(
         draft_runners=draft_runners,
         context=RuntimeContext(
             run_config={
+                "run_id": f"{settings['run_id']}:{method}",
+                "target_session_run_id": f"{settings['target_session_namespace']}:{method}",
+                "target_linear_verify_backend": settings["target_linear_verify_backend"],
+                "target_linear_batch_session_max_group_size": settings[
+                    "target_linear_batch_session_max_group_size"
+                ],
+                "decoding": dict(settings.get("decoding") or {}),
                 "method": method,
                 "eos_token_ids": eos_token_ids,
                 "draft_worker_count": len(draft_runners),
@@ -1532,11 +2035,77 @@ def _transport_profile(settings: dict[str, Any]) -> TransportProfile:
     )
 
 
+def _linear_acceptance_policy(settings: dict[str, Any]) -> Any:
+    if _sampling_decoding_enabled(settings):
+        return SamplingPrefixAcceptancePolicy()
+    return GreedyPrefixAcceptancePolicy()
+
+
+def _sampling_decoding_enabled(settings: dict[str, Any]) -> bool:
+    decoding = dict(settings.get("decoding") or {})
+    return str(decoding.get("mode") or decoding.get("decoding_mode") or "").strip().lower() == "sampling"
+
+
+def _validate_target_only_backend(settings: dict[str, Any], response: Any) -> None:
+    expected = str(settings.get("target_only_baseline") or "").strip().lower()
+    if not expected:
+        return
+    metadata = dict(getattr(response, "metadata", {}) or {})
+    timing = dict(getattr(response, "timing", {}) or {})
+    actual = str(metadata.get("target_only_backend") or timing.get("target_generate_mode") or "").strip().lower()
+    aliases = {
+        "plain_hf_full_prefill": {"plain_hf_full_prefill", "hf_full_prefill", "plain_full_prefill"},
+        "hf_full_prefill": {"plain_hf_full_prefill", "hf_full_prefill", "plain_full_prefill"},
+        "plain_full_prefill": {"plain_hf_full_prefill", "hf_full_prefill", "plain_full_prefill"},
+        "qwen3_graph_cached": {"target_only_kv_decode", "qwen3_graph_cached", "graph_cached", "graph_greedy"},
+        "graph_cached": {"target_only_kv_decode", "qwen3_graph_cached", "graph_cached", "graph_greedy"},
+        "graph_greedy": {"target_only_kv_decode", "qwen3_graph_cached", "graph_cached", "graph_greedy"},
+        "target_only_kv_decode": {"target_only_kv_decode", "qwen3_graph_cached", "graph_cached", "graph_greedy"},
+        "kv_decode": {"target_only_kv_decode", "qwen3_graph_cached", "graph_cached", "graph_greedy"},
+        "greedy_next_token_loop": {"greedy_next_token_loop"},
+    }
+    if expected in aliases and actual not in aliases[expected]:
+        raise RuntimeError(
+            "Target-only backend mismatch: "
+            f"requested {expected!r}, but A100 service returned {actual!r}. "
+            "Restart the target service with the current a100_target_service.py before rerunning the matrix."
+        )
+
+
 def _linear_verifier(settings: dict[str, Any], transport_profile: TransportProfile) -> Any:
     urls = [str(url) for url in settings.get("target_urls") or [settings["target_url"]]]
     if len(urls) <= 1:
         return HttpLinearVerifierClient(base_url=urls[0], transport_profile=transport_profile)
     return HttpLinearVerifierPoolClient(base_urls=urls, transport_profile=transport_profile)
+
+
+def _maybe_reset_target_cache(settings: dict[str, Any], method: str) -> None:
+    if not bool(settings.get("reset_target_cache_between_methods")):
+        return
+    for target_url in [str(url).rstrip("/") for url in settings.get("target_urls") or [settings["target_url"]]]:
+        reset_url = target_url + "/reset_cache"
+        payload = {
+            "reason": f"{settings['run_id']}:{method}:method_start",
+            "run_id": settings["run_id"],
+            "method": method,
+        }
+        body = json.dumps(payload).encode("utf-8")
+        request = urllib.request.Request(
+            reset_url,
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=10) as response:
+                result = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"Target cache reset failed at {reset_url}: HTTP {exc.code}: {detail}") from None
+        except urllib.error.URLError as exc:
+            raise RuntimeError(f"Target cache reset failed at {reset_url}: {exc}") from None
+        if result.get("status") != "ok" or not result.get("reset"):
+            raise RuntimeError(f"Target cache reset failed at {reset_url}: {result}")
 
 
 def _assert_target_graph_backend(settings: dict[str, Any]) -> None:
@@ -1753,9 +2322,9 @@ def _write_dip_sd_method_artifacts(result: RuntimeRunResult, output_dir: Path) -
                 "offline_plan_source": hints_metadata.get("offline_plan_source"),
                 "planned_batch_count": hints_metadata.get("planned_batch_count"),
                 "solver_planned_batch_count": hints_metadata.get("solver_planned_batch_count"),
-                "hybrid_single_batch_threshold": hints_metadata.get("hybrid_single_batch_threshold"),
-                "hybrid_single_batch_applied": hints_metadata.get("hybrid_single_batch_applied"),
-                "hybrid_single_batch_reason": hints_metadata.get("hybrid_single_batch_reason"),
+                "dip_sd_single_batch_threshold": hints_metadata.get("dip_sd_single_batch_threshold"),
+                "dip_sd_single_batch_applied": hints_metadata.get("dip_sd_single_batch_applied"),
+                "dip_sd_single_batch_reason": hints_metadata.get("dip_sd_single_batch_reason"),
                 "estimated_pipeline_span_ms": hints_metadata.get("estimated_pipeline_span_ms"),
                 "estimated_throughput_tokens_per_s": hints_metadata.get("estimated_throughput_tokens_per_s"),
                 "latency_calibration_profile": hints_metadata.get("latency_calibration_profile"),
@@ -1790,9 +2359,9 @@ def _write_dip_sd_method_artifacts(result: RuntimeRunResult, output_dir: Path) -
             "offline_plan_source",
             "planned_batch_count",
             "solver_planned_batch_count",
-            "hybrid_single_batch_threshold",
-            "hybrid_single_batch_applied",
-            "hybrid_single_batch_reason",
+            "dip_sd_single_batch_threshold",
+            "dip_sd_single_batch_applied",
+            "dip_sd_single_batch_reason",
             "estimated_pipeline_span_ms",
             "estimated_throughput_tokens_per_s",
             "latency_calibration_profile",
@@ -1831,7 +2400,7 @@ def _write_dip_sd_method_artifacts(result: RuntimeRunResult, output_dir: Path) -
             "estimated_max_draft_verify_ms",
             "planned_batch_count",
             "solver_planned_batch_count",
-            "hybrid_single_batch_applied",
+            "dip_sd_single_batch_applied",
             "requested_solver_mode",
             "solver_mode",
             "solver_backend_name",
@@ -1946,6 +2515,10 @@ def _dip_sd_offline_plan_entry_from_event(
     positional_batches = _dip_sd_positional_batches(preferred_batches, request_order)
     if not positional_batches:
         return None
+    positional_worker_preferences = _dip_sd_positional_worker_preferences(
+        metadata.get("worker_preferences"),
+        request_order,
+    )
     shape_key = str(hints_metadata.get("offline_plan_shape_key"))
     source = str(hints_metadata.get("offline_plan_source") or "online_solver_trace")
     entry: dict[str, Any] = {
@@ -1961,14 +2534,16 @@ def _dip_sd_offline_plan_entry_from_event(
             hints_metadata.get("solver_planned_batch_count") or len(positional_batches)
         ),
     }
+    if positional_worker_preferences:
+        entry["worker_preferences"] = positional_worker_preferences
     optional_fields = (
         "requested_solver_mode",
         "solver_mode",
         "solver_backend_name",
         "paper_solver_complete",
-        "hybrid_single_batch_applied",
-        "hybrid_single_batch_reason",
-        "hybrid_single_batch_threshold",
+        "dip_sd_single_batch_applied",
+        "dip_sd_single_batch_reason",
+        "dip_sd_single_batch_threshold",
         "estimated_pipeline_span_ms",
         "estimated_throughput_tokens_per_s",
         "acceptance_cache_bucket",
@@ -2018,6 +2593,18 @@ def _dip_sd_positional_batches(raw: Any, request_order: list[str]) -> list[list[
     return batches
 
 
+def _dip_sd_positional_worker_preferences(raw: Any, request_order: list[str]) -> list[str]:
+    if not isinstance(raw, dict) or not request_order:
+        return []
+    preferences: list[str] = []
+    for request_id in request_order:
+        worker_id = raw.get(request_id)
+        if worker_id is None:
+            return []
+        preferences.append(str(worker_id))
+    return preferences
+
+
 def _dip_sd_request_position(
     value: Any,
     index_by_request: dict[str, int],
@@ -2054,7 +2641,7 @@ def _dip_sd_estimated_vs_actual_rows(result: RuntimeRunResult) -> list[dict[str,
                 "estimated_max_draft_verify_ms": None,
                 "planned_batch_count": None,
                 "solver_planned_batch_count": None,
-                "hybrid_single_batch_applied": None,
+                "dip_sd_single_batch_applied": None,
                 "requested_solver_mode": None,
                 "solver_mode": None,
                 "solver_backend_name": None,
@@ -2085,7 +2672,7 @@ def _dip_sd_estimated_vs_actual_rows(result: RuntimeRunResult) -> list[dict[str,
             row["estimated_max_draft_verify_ms"] = hints_metadata.get("estimated_max_draft_verify_ms")
             row["planned_batch_count"] = hints_metadata.get("planned_batch_count")
             row["solver_planned_batch_count"] = hints_metadata.get("solver_planned_batch_count")
-            row["hybrid_single_batch_applied"] = hints_metadata.get("hybrid_single_batch_applied")
+            row["dip_sd_single_batch_applied"] = hints_metadata.get("dip_sd_single_batch_applied")
             row["requested_solver_mode"] = hints_metadata.get("requested_solver_mode")
             row["solver_mode"] = hints_metadata.get("solver_mode")
             row["solver_backend_name"] = hints_metadata.get("solver_backend_name")
@@ -2203,7 +2790,7 @@ def _build_combined_summary(
     *,
     method_results: dict[str, RuntimeRunResult] | None = None,
 ) -> dict[str, Any]:
-    """比较 target_only/linear/tree 输出是否一致。"""
+    """Summarize legacy exact replay and sampling-aware correctness gates."""
     target = method_outputs.get("target_only")
     request_ids = sorted({request_id for outputs in method_outputs.values() for request_id in outputs})
     matches_by_request: dict[str, dict[str, bool | None]] = {}
@@ -2226,11 +2813,30 @@ def _build_combined_summary(
         for method, tokens in method_outputs.items()
         if method != "target_only"
     }
+    accept_metadata = _winner_accept_metadata_by_request(method_results or {})
+    correctness_by_request = _correctness_by_request(
+        method_outputs,
+        request_ids=request_ids,
+        matches_by_request=matches_by_request,
+        accept_metadata=accept_metadata,
+    )
+    correctness_evaluation = _correctness_evaluation_by_method(
+        method_outputs,
+        request_ids=request_ids,
+        matches_target_only=matches_target_only,
+        correctness_by_request=correctness_by_request,
+    )
     summary = {
         "methods": sorted(method_outputs),
         "generated_ids_by_method": method_outputs,
         "matches_target_only": matches_target_only,
         "matches_by_request": matches_by_request,
+        "correctness_gate_passed": {
+            method: evaluation.get("correctness_gate_passed")
+            for method, evaluation in correctness_evaluation.items()
+        },
+        "correctness_evaluation": correctness_evaluation,
+        "correctness_by_request": correctness_by_request,
         "request_count": len(request_ids),
     }
     if method_results:
@@ -2239,13 +2845,221 @@ def _build_combined_summary(
             for method, result in method_results.items()
         }
         summary["method_efficiency"] = method_efficiency
-        summary["theory_checks"] = _theory_checks(method_efficiency, matches_target_only)
+        summary["theory_checks"] = _theory_checks(method_efficiency, matches_target_only, correctness_evaluation)
         summary["method_reproduction"] = _method_reproduction_report(
             method_results,
             method_efficiency,
             matches_target_only,
+            correctness_evaluation,
         )
     return summary
+
+
+def _winner_accept_metadata_by_request(
+    method_results: dict[str, RuntimeRunResult],
+) -> dict[str, dict[str, list[dict[str, Any]]]]:
+    by_method: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    for method, result in method_results.items():
+        method_events: dict[str, list[dict[str, Any]]] = {}
+        for event in result.events.events:
+            if event.phase != "accept.apply" or not event.request_id:
+                continue
+            metadata = dict(event.metadata or {})
+            if metadata.get("candidate_winner") is False:
+                continue
+            method_events.setdefault(str(event.request_id), []).append(metadata)
+        if method_events:
+            by_method[method] = method_events
+    return by_method
+
+
+def _correctness_by_request(
+    method_outputs: dict[str, dict[str, list[int]]],
+    *,
+    request_ids: list[str],
+    matches_by_request: dict[str, dict[str, bool | None]],
+    accept_metadata: dict[str, dict[str, list[dict[str, Any]]]],
+) -> dict[str, dict[str, dict[str, Any]]]:
+    rows: dict[str, dict[str, dict[str, Any]]] = {}
+    for request_id in request_ids:
+        rows[request_id] = {}
+        for method in sorted(method_outputs):
+            if method == "target_only":
+                continue
+            legacy_match = (matches_by_request.get(request_id) or {}).get(method)
+            rows[request_id][method] = _request_correctness_evaluation(
+                legacy_match=legacy_match,
+                accept_events=(accept_metadata.get(method) or {}).get(request_id, []),
+            )
+    return rows
+
+
+def _request_correctness_evaluation(
+    *,
+    legacy_match: bool | None,
+    accept_events: list[dict[str, Any]],
+) -> dict[str, Any]:
+    decoding_modes = sorted(
+        {
+            mode
+            for metadata in accept_events
+            for mode in [_decoding_mode_from_metadata(metadata)]
+            if mode
+        }
+    )
+    single_run_values = [
+        value
+        for value in (_bool_or_none(metadata.get("single_run_token_match_required")) for metadata in accept_events)
+        if value is not None
+    ]
+    fixed_seed_values = [
+        value
+        for value in (_bool_or_none(metadata.get("fixed_seed_reproducible")) for metadata in accept_events)
+        if value is not None
+    ]
+    sampling_verifier_values = [
+        value
+        for value in (_bool_or_none(metadata.get("sampling_verifier")) for metadata in accept_events)
+        if value is not None
+    ]
+    single_run_required = False if any(value is False for value in single_run_values) else True
+    sampling_mode = (
+        "sampling" in decoding_modes
+        or any(value is False for value in single_run_values)
+        or any(sampling_verifier_values)
+    )
+    sampling_verifier = bool(sampling_mode and (any(sampling_verifier_values) or "sampling" in decoding_modes))
+    same_distribution = bool(sampling_mode and sampling_verifier and single_run_required is False)
+    fixed_seed_reproducible = bool(any(fixed_seed_values))
+    if same_distribution:
+        gate = "sampling_distribution"
+        gate_passed: bool | None = True
+        reason = "sampling verifier/correction preserves target distribution; exact token replay is not required"
+    else:
+        gate = "strict_token_match"
+        gate_passed = legacy_match
+        reason = (
+            "generated tokens exactly match target-only"
+            if legacy_match is True
+            else "generated tokens differ from target-only"
+            if legacy_match is False
+            else "target-only comparison unavailable"
+        )
+    return {
+        "correctness_gate": gate,
+        "correctness_gate_passed": gate_passed,
+        "legacy_matches_target_only": legacy_match,
+        "decoding_modes": decoding_modes,
+        "decoding_mode": decoding_modes[0] if len(decoding_modes) == 1 else None,
+        "single_run_token_match_required": single_run_required,
+        "same_distribution": same_distribution,
+        "sampling_verifier": sampling_verifier,
+        "sampling_correction_event_count": sum(
+            1 for metadata in accept_events if _bool_or_none(metadata.get("sampling_correction")) is True
+        ),
+        "fixed_seed_reproducible": fixed_seed_reproducible,
+        "accept_event_count": len(accept_events),
+        "reason": reason,
+    }
+
+
+def _correctness_evaluation_by_method(
+    method_outputs: dict[str, dict[str, list[int]]],
+    *,
+    request_ids: list[str],
+    matches_target_only: dict[str, bool | None],
+    correctness_by_request: dict[str, dict[str, dict[str, Any]]],
+) -> dict[str, dict[str, Any]]:
+    evaluations: dict[str, dict[str, Any]] = {
+        "target_only": {
+            "correctness_gate": "baseline",
+            "correctness_gate_passed": method_outputs.get("target_only") is not None,
+            "legacy_matches_target_only": True,
+            "single_run_token_match_required": True,
+            "same_distribution": True,
+            "fixed_seed_reproducible": None,
+            "request_count": len(request_ids),
+        }
+    }
+    for method in sorted(method for method in method_outputs if method != "target_only"):
+        request_evaluations = [
+            (correctness_by_request.get(request_id) or {}).get(method)
+            for request_id in request_ids
+        ]
+        request_evaluations = [evaluation for evaluation in request_evaluations if isinstance(evaluation, dict)]
+        gate_values = [evaluation.get("correctness_gate_passed") for evaluation in request_evaluations]
+        if gate_values and all(value is True for value in gate_values):
+            gate_passed: bool | None = True
+        elif any(value is False for value in gate_values):
+            gate_passed = False
+        else:
+            gate_passed = matches_target_only.get(method)
+        gates = sorted({str(evaluation.get("correctness_gate")) for evaluation in request_evaluations if evaluation.get("correctness_gate")})
+        modes = sorted(
+            {
+                str(mode)
+                for evaluation in request_evaluations
+                for mode in list(evaluation.get("decoding_modes") or [])
+            }
+        )
+        single_run_required_values = [
+            evaluation.get("single_run_token_match_required")
+            for evaluation in request_evaluations
+            if evaluation.get("single_run_token_match_required") is not None
+        ]
+        evaluations[method] = {
+            "correctness_gate": gates[0] if len(gates) == 1 else "mixed" if gates else "strict_token_match",
+            "correctness_gate_passed": gate_passed,
+            "legacy_matches_target_only": matches_target_only.get(method),
+            "single_run_token_match_required": (
+                False
+                if any(value is False for value in single_run_required_values)
+                else True
+                if single_run_required_values
+                else True
+            ),
+            "same_distribution_request_count": sum(
+                1 for evaluation in request_evaluations if evaluation.get("same_distribution") is True
+            ),
+            "strict_token_match_request_count": sum(
+                1 for evaluation in request_evaluations if evaluation.get("legacy_matches_target_only") is True
+            ),
+            "legacy_mismatch_request_count": sum(
+                1 for evaluation in request_evaluations if evaluation.get("legacy_matches_target_only") is False
+            ),
+            "fixed_seed_reproducible_request_count": sum(
+                1 for evaluation in request_evaluations if evaluation.get("fixed_seed_reproducible") is True
+            ),
+            "sampling_correction_event_count": sum(
+                int(evaluation.get("sampling_correction_event_count") or 0)
+                for evaluation in request_evaluations
+            ),
+            "decoding_modes": modes,
+            "request_count": len(request_ids),
+        }
+    return evaluations
+
+
+def _decoding_mode_from_metadata(metadata: dict[str, Any]) -> str | None:
+    if metadata.get("decoding_mode") is not None:
+        return str(metadata.get("decoding_mode"))
+    decoding = metadata.get("decoding")
+    if isinstance(decoding, dict) and decoding.get("mode") is not None:
+        return str(decoding.get("mode"))
+    return None
+
+
+def _bool_or_none(value: Any) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return None
+    text = str(value).strip().lower()
+    if text in {"1", "true", "yes", "y"}:
+        return True
+    if text in {"0", "false", "no", "n"}:
+        return False
+    return None
 
 
 def _method_efficiency_metrics(result: RuntimeRunResult) -> dict[str, Any]:
@@ -2272,6 +3086,9 @@ def _method_efficiency_metrics(result: RuntimeRunResult) -> dict[str, Any]:
     tree_root_guard_total_ms = 0.0
     tree_corrective_fallback_event_count = 0
     tree_corrective_fallback_total_ms = 0.0
+    tree_path_repair_event_count = 0
+    tree_path_repair_repaired_count = 0
+    tree_path_repair_total_ms = 0.0
     tree_backend_fallback_event_count = 0
     tree_backend_fallback_total_ms = 0.0
     proactive_reused_token_count = 0
@@ -2307,6 +3124,10 @@ def _method_efficiency_metrics(result: RuntimeRunResult) -> dict[str, Any]:
     tree_forward_batch_kinds: set[str] = set()
     linear_forward_batch_kinds: set[str] = set()
     linear_shared_forward_ids: set[str] = set()
+    linear_early_mismatch_return_count = 0
+    linear_batch_session_decode_group_sizes: list[int] = []
+    linear_batch_session_decode_group_split_count = 0
+    linear_batch_session_shared_forward_ids: set[str] = set()
     draft_worker_ids: set[str] = set()
     target_verify_urls: set[str] = set()
     verify_intervals: set[tuple[int, int, str | None]] = set()
@@ -2324,9 +3145,19 @@ def _method_efficiency_metrics(result: RuntimeRunResult) -> dict[str, Any]:
     fallback_release_count = 0
     fallback_released_token_count = 0
     sled_static_queue_batch_count = 0
+    sled_online_queue_batch_count = 0
+    sled_queue_batch_full_count = 0
+    sled_queue_timeout_batch_count = 0
+    sled_queue_final_flush_batch_count = 0
     sled_static_queue_padding_token_count = 0
     sled_static_queue_token_slots = 0
     sled_static_queue_max_wait_ms = 0.0
+    sled_adaptive_max_speculation_plan_count = 0
+    sled_adaptive_max_speculation_applied_count = 0
+    sled_adaptive_max_speculation_max_tokens = 0
+    sled_adaptive_confidence_plan_count = 0
+    sled_adaptive_confidence_applied_count = 0
+    sled_adaptive_confidence_min_threshold = None
     steady_state_prefetch_submit_count = 0
     steady_state_prefetch_reuse_event_count = 0
     steady_state_prefetch_reused_draft_count = 0
@@ -2334,11 +3165,48 @@ def _method_efficiency_metrics(result: RuntimeRunResult) -> dict[str, Any]:
     steady_state_prefetch_original_draft_token_count = 0
     steady_state_prefetch_reused_draft_token_count = 0
     steady_state_prefetch_discard_count = 0
+    draft_greedy_kv_cache_event_count = 0
+    draft_greedy_kv_cache_reuse_count = 0
+    draft_end_by_proposal: dict[str, tuple[int, str | None]] = {}
+    pipeline_stage_proposal_ids: list[list[str]] = []
     for event in result.events.events:
+        if event.phase == "scheduler.plan":
+            metadata = dict(event.metadata or {})
+            hints_metadata = dict(metadata.get("hints_metadata") or metadata.get("planning_hints") or {})
+            if hints_metadata.get("adaptive_max_speculation_enabled") is not None:
+                sled_adaptive_max_speculation_plan_count += 1
+                if hints_metadata.get("adaptive_max_speculation_applied"):
+                    sled_adaptive_max_speculation_applied_count += 1
+                sled_adaptive_max_speculation_max_tokens = max(
+                    sled_adaptive_max_speculation_max_tokens,
+                    int(hints_metadata.get("max_speculation_tokens") or 0),
+                    int(hints_metadata.get("adaptive_max_speculation_tokens") or 0),
+                )
+            if hints_metadata.get("adaptive_confidence_threshold_enabled") is not None:
+                sled_adaptive_confidence_plan_count += 1
+                if hints_metadata.get("adaptive_confidence_threshold_applied"):
+                    sled_adaptive_confidence_applied_count += 1
+                raw_threshold = hints_metadata.get("confidence_threshold")
+                if raw_threshold is not None:
+                    threshold = float(raw_threshold)
+                    sled_adaptive_confidence_min_threshold = (
+                        threshold
+                        if sled_adaptive_confidence_min_threshold is None
+                        else min(sled_adaptive_confidence_min_threshold, threshold)
+                    )
         if event.phase.startswith("draft.") and event.worker_id:
             draft_worker_ids.add(str(event.worker_id))
         if event.phase == "draft.generate":
             metadata = dict(event.metadata or {})
+            if event.proposal_id and event.end_ns is not None:
+                draft_end_by_proposal[str(event.proposal_id)] = (
+                    int(event.end_ns),
+                    None if event.worker_id is None else str(event.worker_id),
+                )
+            if metadata.get("graph_greedy_draft"):
+                draft_greedy_kv_cache_event_count += 1
+                if metadata.get("greedy_kv_cache_reused"):
+                    draft_greedy_kv_cache_reuse_count += 1
             if metadata.get("steady_state_prefetch"):
                 steady_state_prefetch_reused_draft_count += 1
                 reused_tokens = int(event.tokens_out or metadata.get("prefetch_reused_budget_tokens") or 0)
@@ -2364,6 +3232,11 @@ def _method_efficiency_metrics(result: RuntimeRunResult) -> dict[str, Any]:
             planner_wait_total_ms += float(event.measured_duration_ms or event.duration_ms or 0.0)
         if event.phase in {"pipeline.server_idle", "pipeline.draft_ready_wait"}:
             draft_ready_wait_total_ms += float(event.measured_duration_ms or event.duration_ms or 0.0)
+        if event.phase == "pipeline.stage":
+            metadata = dict(event.metadata or {})
+            proposal_ids = metadata.get("proposal_ids")
+            if isinstance(proposal_ids, list):
+                pipeline_stage_proposal_ids.append([str(proposal_id) for proposal_id in proposal_ids])
         if event.phase == "pipeline.steady_state_prefetch_submit":
             steady_state_prefetch_submit_count += 1
         if event.phase == "pipeline.steady_state_prefetch_reuse":
@@ -2447,6 +3320,15 @@ def _method_efficiency_metrics(result: RuntimeRunResult) -> dict[str, Any]:
             fallback_released_token_count += int(metadata.get("fallback_released_token_count") or 0)
             if metadata.get("sled_static_queue"):
                 sled_static_queue_batch_count += 1
+                if metadata.get("sled_online_queue"):
+                    sled_online_queue_batch_count += 1
+                dispatch_reason = str(metadata.get("dispatch_reason") or "")
+                if dispatch_reason == "batch_full":
+                    sled_queue_batch_full_count += 1
+                elif dispatch_reason == "timeout":
+                    sled_queue_timeout_batch_count += 1
+                elif dispatch_reason == "final_flush":
+                    sled_queue_final_flush_batch_count += 1
                 waits = [float(value) for value in dict(metadata.get("queue_wait_ms_by_request") or {}).values()]
                 queue_wait_total_ms += sum(waits)
                 sled_static_queue_max_wait_ms = max(sled_static_queue_max_wait_ms, max(waits, default=0.0))
@@ -2479,6 +3361,32 @@ def _method_efficiency_metrics(result: RuntimeRunResult) -> dict[str, Any]:
         queue_wait_total_ms += float(timing.get("queue_wait_ms") or 0.0)
         if "target_forward_events" in timing:
             forward_events = list(timing.get("target_forward_events") or [])
+            for forward_event in forward_events:
+                forward_metadata = dict(forward_event.get("metadata") or {})
+                if forward_metadata.get("linear_early_mismatch_return"):
+                    linear_early_mismatch_return_count += 1
+                group_sizes = forward_metadata.get("linear_batch_session_decode_group_sizes")
+                if isinstance(group_sizes, list):
+                    shared_forward_id = (
+                        forward_metadata.get("shared_forward_id")
+                        or forward_event.get("shared_forward_id")
+                        or forward_event.get("shared_batch_event_id")
+                    )
+                    if shared_forward_id is not None:
+                        shared_forward_id = str(shared_forward_id)
+                    if shared_forward_id is None or shared_forward_id not in linear_batch_session_shared_forward_ids:
+                        if shared_forward_id is not None:
+                            linear_batch_session_shared_forward_ids.add(shared_forward_id)
+                        linear_batch_session_decode_group_sizes.extend(int(group_size) for group_size in group_sizes)
+                        linear_batch_session_decode_group_split_count += int(
+                            forward_metadata.get("linear_batch_session_decode_group_split_count") or 0
+                        )
+                else:
+                    group_size = forward_metadata.get("linear_batch_session_decode_group_size")
+                    if group_size is not None:
+                        linear_batch_session_decode_group_sizes.append(int(group_size))
+                    if forward_metadata.get("linear_batch_session_decode_group_split"):
+                        linear_batch_session_decode_group_split_count += 1
             linear_call_count = _linear_forward_call_count(forward_events, linear_shared_forward_ids)
             target_forward_event_count += len(forward_events)
             target_forward_call_count += linear_call_count
@@ -2494,11 +3402,18 @@ def _method_efficiency_metrics(result: RuntimeRunResult) -> dict[str, Any]:
             for forward_event in forward_events:
                 kind = str(forward_event.get("kind", ""))
                 event_duration_ms = float(forward_event.get("duration_ms") or 0.0)
+                forward_metadata = dict(forward_event.get("metadata") or {})
                 event_call_count = _estimated_target_call_count(forward_event)
                 target_forward_call_count += event_call_count
-                is_corrective_fallback = bool(
-                    dict(forward_event.get("metadata") or {}).get("fallback_reason")
+                is_path_repair = kind in {"tree_path_repair", "tree_leaf_bonus_repair"} or bool(
+                    forward_metadata.get("tree_path_repair_batch")
                 )
+                if is_path_repair:
+                    tree_path_repair_event_count += 1
+                    tree_path_repair_total_ms += event_duration_ms
+                    if forward_event.get("repaired"):
+                        tree_path_repair_repaired_count += 1
+                is_corrective_fallback = bool(forward_metadata.get("fallback_reason"))
                 is_batch_tree_choice = _is_batch_tree_choice_event(forward_event)
                 if is_batch_tree_choice:
                     tree_choice_batch_event_count += 1
@@ -2574,6 +3489,29 @@ def _method_efficiency_metrics(result: RuntimeRunResult) -> dict[str, Any]:
     server_idle_gap_ms = _interval_idle_gap_ms(list(verify_intervals))
     http_total_ms += sum((end_ns - start_ns) / 1_000_000 for start_ns, end_ns, _batch_id in verify_intervals)
     effective_total_ms = runtime_round_total_ms if runtime_round_total_ms > 0 else http_total_ms
+    request_count = len(result.request_results)
+    request_e2e_latencies_ms = [
+        float(latency)
+        for latency in (request.e2e_latency_ms for request in result.request_results)
+        if latency is not None
+    ]
+    mean_e2e_latency_per_request_ms = (
+        sum(request_e2e_latencies_ms) / len(request_e2e_latencies_ms)
+        if request_e2e_latencies_ms
+        else None
+    )
+    max_e2e_latency_per_request_ms = max(request_e2e_latencies_ms, default=None)
+    min_e2e_latency_per_request_ms = min(request_e2e_latencies_ms, default=None)
+    wall_time_per_request_proxy_ms = (
+        effective_total_ms / request_count
+        if request_count and effective_total_ms > 0
+        else None
+    )
+    inter_token_latency_proxy_ms = (
+        effective_total_ms / output_token_count
+        if output_token_count and effective_total_ms > 0
+        else None
+    )
     wstgr_tokens_per_s = (
         output_token_count / (effective_total_ms / 1000.0)
         if effective_total_ms > 0
@@ -2584,7 +3522,26 @@ def _method_efficiency_metrics(result: RuntimeRunResult) -> dict[str, Any]:
         if target_forward_call_count
         else None
     )
+    draft_greedy_kv_cache_reuse_rate = (
+        None
+        if not draft_greedy_kv_cache_event_count
+        else draft_greedy_kv_cache_reuse_count / max(1, draft_greedy_kv_cache_event_count)
+    )
     setup_metrics = _setup_metrics(result)
+    actual_group_sync_wait_total_ms, actual_group_sync_wait_max_ms = _actual_group_sync_wait_ms(
+        pipeline_stage_proposal_ids,
+        draft_end_by_proposal,
+    )
+    linear_batch_session_decode_group_count = len(linear_batch_session_decode_group_sizes)
+    linear_batch_session_decode_group_max_size = max(linear_batch_session_decode_group_sizes, default=0)
+    linear_batch_session_decode_group_mean_size = (
+        sum(linear_batch_session_decode_group_sizes) / linear_batch_session_decode_group_count
+        if linear_batch_session_decode_group_count
+        else None
+    )
+    linear_batch_session_decode_group_gt1_count = sum(
+        1 for group_size in linear_batch_session_decode_group_sizes if group_size > 1
+    )
     return {
         "output_token_count": output_token_count,
         "proposal_count": proposal_count,
@@ -2620,6 +3577,9 @@ def _method_efficiency_metrics(result: RuntimeRunResult) -> dict[str, Any]:
         "tree_root_guard_total_ms": round(tree_root_guard_total_ms, 6),
         "tree_corrective_fallback_event_count": tree_corrective_fallback_event_count,
         "tree_corrective_fallback_total_ms": round(tree_corrective_fallback_total_ms, 6),
+        "tree_path_repair_event_count": tree_path_repair_event_count,
+        "tree_path_repair_repaired_count": tree_path_repair_repaired_count,
+        "tree_path_repair_total_ms": round(tree_path_repair_total_ms, 6),
         "tree_backend_fallback_event_count": tree_backend_fallback_event_count,
         "tree_backend_fallback_total_ms": round(tree_backend_fallback_total_ms, 6),
         "proactive_alignment_rate": None
@@ -2662,7 +3622,30 @@ def _method_efficiency_metrics(result: RuntimeRunResult) -> dict[str, Any]:
         "steady_state_prefetch_original_draft_token_count": steady_state_prefetch_original_draft_token_count,
         "steady_state_prefetch_reused_draft_token_count": steady_state_prefetch_reused_draft_token_count,
         "steady_state_prefetch_discard_count": steady_state_prefetch_discard_count,
+        "draft_greedy_kv_cache_event_count": draft_greedy_kv_cache_event_count,
+        "draft_greedy_kv_cache_reuse_count": draft_greedy_kv_cache_reuse_count,
+        "draft_greedy_kv_cache_reuse_rate": None
+        if draft_greedy_kv_cache_reuse_rate is None
+        else round(draft_greedy_kv_cache_reuse_rate, 6),
+        "actual_group_sync_wait_total_ms": round(actual_group_sync_wait_total_ms, 6),
+        "actual_group_sync_wait_max_ms": round(actual_group_sync_wait_max_ms, 6),
         "effective_total_ms": round(effective_total_ms, 6),
+        "completed_request_count": len(request_e2e_latencies_ms),
+        "mean_e2e_latency_per_request_ms": None
+        if mean_e2e_latency_per_request_ms is None
+        else round(mean_e2e_latency_per_request_ms, 6),
+        "max_e2e_latency_per_request_ms": None
+        if max_e2e_latency_per_request_ms is None
+        else round(max_e2e_latency_per_request_ms, 6),
+        "min_e2e_latency_per_request_ms": None
+        if min_e2e_latency_per_request_ms is None
+        else round(min_e2e_latency_per_request_ms, 6),
+        "wall_time_per_request_proxy_ms": None
+        if wall_time_per_request_proxy_ms is None
+        else round(wall_time_per_request_proxy_ms, 6),
+        "inter_token_latency_proxy_ms": None
+        if inter_token_latency_proxy_ms is None
+        else round(inter_token_latency_proxy_ms, 6),
         "wstgr_tokens_per_s": None if wstgr_tokens_per_s is None else round(wstgr_tokens_per_s, 6),
         "output_tokens_per_target_call": None
         if output_tokens_per_target_call is None
@@ -2670,6 +3653,14 @@ def _method_efficiency_metrics(result: RuntimeRunResult) -> dict[str, Any]:
         "round_count": round_count,
         "tree_forward_batch_kinds": sorted(tree_forward_batch_kinds),
         "linear_forward_batch_kinds": sorted(linear_forward_batch_kinds),
+        "linear_early_mismatch_return_count": linear_early_mismatch_return_count,
+        "linear_batch_session_decode_group_count": linear_batch_session_decode_group_count,
+        "linear_batch_session_decode_group_max_size": linear_batch_session_decode_group_max_size,
+        "linear_batch_session_decode_group_mean_size": None
+        if linear_batch_session_decode_group_mean_size is None
+        else round(linear_batch_session_decode_group_mean_size, 6),
+        "linear_batch_session_decode_group_gt1_count": linear_batch_session_decode_group_gt1_count,
+        "linear_batch_session_decode_group_split_count": linear_batch_session_decode_group_split_count,
         "negative_network_residual_count": negative_network_residual_count,
         "draft_worker_count": len(draft_worker_ids),
         "draft_worker_ids": sorted(draft_worker_ids),
@@ -2692,9 +3683,19 @@ def _method_efficiency_metrics(result: RuntimeRunResult) -> dict[str, Any]:
         "fallback_release_count": fallback_release_count,
         "fallback_released_token_count": fallback_released_token_count,
         "sled_static_queue_batch_count": sled_static_queue_batch_count,
+        "sled_online_queue_batch_count": sled_online_queue_batch_count,
+        "sled_queue_batch_full_count": sled_queue_batch_full_count,
+        "sled_queue_timeout_batch_count": sled_queue_timeout_batch_count,
+        "sled_queue_final_flush_batch_count": sled_queue_final_flush_batch_count,
         "sled_static_queue_padding_token_count": sled_static_queue_padding_token_count,
         "sled_static_queue_token_slots": sled_static_queue_token_slots,
         "sled_static_queue_max_wait_ms": round(sled_static_queue_max_wait_ms, 6),
+        "sled_adaptive_max_speculation_plan_count": sled_adaptive_max_speculation_plan_count,
+        "sled_adaptive_max_speculation_applied_count": sled_adaptive_max_speculation_applied_count,
+        "sled_adaptive_max_speculation_max_tokens": sled_adaptive_max_speculation_max_tokens,
+        "sled_adaptive_confidence_plan_count": sled_adaptive_confidence_plan_count,
+        "sled_adaptive_confidence_applied_count": sled_adaptive_confidence_applied_count,
+        "sled_adaptive_confidence_min_threshold": sled_adaptive_confidence_min_threshold,
         "raw_target_forward_call_count": target_forward_call_count,
         "setup_load_draft_model_ms": setup_metrics["setup_load_draft_model_ms"],
         "setup_warm_draft_workers_ms": setup_metrics["setup_warm_draft_workers_ms"],
@@ -2783,6 +3784,31 @@ def _interval_idle_gap_ms(verify_intervals: list[tuple[int, int, str | None]]) -
     return sum(max(0, start - previous_end) for (_previous_start, previous_end), (start, _end) in zip(merged, merged[1:])) / 1_000_000
 
 
+def _actual_group_sync_wait_ms(
+    stage_proposal_ids: list[list[str]],
+    draft_end_by_proposal: dict[str, tuple[int, str | None]],
+) -> tuple[float, float]:
+    """Compute cross-worker draft sync wait per verify stage from recorded events."""
+    total_ns = 0
+    max_ns = 0
+    for proposal_ids in stage_proposal_ids:
+        worker_ready: dict[str, int] = {}
+        for proposal_id in proposal_ids:
+            record = draft_end_by_proposal.get(str(proposal_id))
+            if record is None:
+                continue
+            end_ns, worker_id = record
+            if not worker_id:
+                continue
+            worker_ready[worker_id] = max(worker_ready.get(worker_id, 0), int(end_ns))
+        if len(worker_ready) <= 1:
+            continue
+        sync_ns = max(worker_ready.values()) - min(worker_ready.values())
+        total_ns += max(0, sync_ns)
+        max_ns = max(max_ns, sync_ns)
+    return total_ns / 1_000_000, max_ns / 1_000_000
+
+
 def _tree_choice_width(forward_event: dict[str, Any]) -> int:
     """返回一次 tree choice forward 覆盖的 parent prefix 数。"""
     for key in ("choice_count", "batch_size", "parent_prefix_count"):
@@ -2832,102 +3858,46 @@ def _linear_forward_call_count(forward_events: list[dict[str, Any]], seen_shared
 def _theory_checks(
     method_efficiency: dict[str, dict[str, Any]],
     matches_target_only: dict[str, bool | None],
+    correctness_evaluation: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """生成和推测解码理论相关的机器可读检查项。"""
-    linear = method_efficiency.get("linear", {})
-    stop_wait_tree = method_efficiency.get("tree_stop_wait") or method_efficiency.get("tree") or {}
+    """生成四方法主线相关的机器可读检查项。"""
+    correctness_evaluation = dict(correctness_evaluation or {})
+    target = method_efficiency.get("target_only") or {}
     specedge = method_efficiency.get("specedge_pipeline") or {}
-    tree = stop_wait_tree or specedge
-    linear_calls = int(linear.get("main_target_forward_call_count") or linear.get("target_forward_call_count") or 0)
-    tree_main_calls = int(tree.get("main_target_forward_call_count") or 0)
-    tree_raw_calls = int(tree.get("target_forward_call_count") or tree.get("target_forward_event_count") or 0)
-    tree_choice_prefixes = int(tree.get("main_tree_choice_prefix_count") or tree.get("tree_choice_prefix_count") or 0)
-    tree_main_call_reduction_vs_linear = (
-        1.0 - (tree_main_calls / linear_calls)
-        if linear_calls
-        else None
-    )
-    tree_raw_call_reduction_vs_linear = (
-        1.0 - (tree_raw_calls / linear_calls)
-        if linear_calls
-        else None
-    )
-    tree_call_reduction_vs_unbatched_tree = (
-        1.0 - (tree_main_calls / tree_choice_prefixes)
-        if tree_choice_prefixes
-        else None
-    )
-    linear_forward_ms = float(linear.get("main_target_forward_total_ms") or linear.get("target_forward_total_ms") or 0.0)
-    tree_main_forward_ms = float(tree.get("main_target_forward_total_ms") or 0.0)
-    tree_raw_forward_ms = float(tree.get("target_forward_total_ms") or 0.0)
-    linear_http_ms = float(linear.get("http_total_ms") or 0.0)
-    tree_http_ms = float(tree.get("http_total_ms") or 0.0)
-    specedge_main_calls = int(specedge.get("main_target_forward_call_count") or 0)
-    specedge_runtime_ms = float(specedge.get("runtime_round_total_ms") or 0.0)
-    stop_wait_runtime_ms = float(stop_wait_tree.get("runtime_round_total_ms") or 0.0)
-    specedge_server_idle_gap_ms = float(specedge.get("server_idle_gap_ms") or 0.0)
-    stop_wait_server_idle_gap_ms = float(stop_wait_tree.get("server_idle_gap_ms") or 0.0)
-    specedge_speedup_vs_stop_wait = (
-        stop_wait_runtime_ms / specedge_runtime_ms
-        if stop_wait_runtime_ms and specedge_runtime_ms
-        else None
-    )
-    return {
-        "linear_matches_target_only": matches_target_only.get("linear"),
-        "tree_matches_target_only": (
-            matches_target_only.get("tree_stop_wait", matches_target_only.get("tree"))
-            if stop_wait_tree
-            else matches_target_only.get("specedge_pipeline")
-        ),
-        "tree_uses_batched_choice_forward": bool(
-            tree.get("main_tree_choice_batch_event_count") or tree.get("tree_choice_batch_event_count")
-        ),
-        "tree_uses_tree_attention": bool(tree.get("tree_attention_event_count")),
-        "tree_target_call_count_lte_linear": (
-            tree_main_calls <= linear_calls
-            if linear_calls and tree_main_calls
+    sled = method_efficiency.get("sled_async") or {}
+    dip_sd = method_efficiency.get("dip_sd") or {}
+    target_ms = float(target.get("effective_total_ms") or target.get("runtime_round_total_ms") or 0.0)
+    target_calls = int(target.get("main_target_forward_call_count") or target.get("target_forward_call_count") or 0)
+
+    checks: dict[str, Any] = {}
+    for method, metrics in (
+        ("specedge_pipeline", specedge),
+        ("sled_async", sled),
+        ("dip_sd", dip_sd),
+    ):
+        method_ms = float(metrics.get("effective_total_ms") or metrics.get("runtime_round_total_ms") or 0.0)
+        method_calls = int(metrics.get("main_target_forward_call_count") or metrics.get("target_forward_call_count") or 0)
+        checks[f"{method}_matches_target_only"] = matches_target_only.get(method)
+        checks[f"{method}_correctness_gate_passed"] = (
+            dict(correctness_evaluation.get(method) or {}).get("correctness_gate_passed")
+        )
+        checks[f"{method}_speedup_vs_target_only"] = (
+            round(target_ms / method_ms, 6)
+            if target_ms and method_ms
             else None
-        ),
-        "tree_main_target_call_count_lte_linear": (
-            tree_main_calls <= linear_calls
-            if linear_calls and tree_main_calls
+        )
+        checks[f"{method}_target_call_count_lte_target_only"] = (
+            method_calls <= target_calls
+            if target_calls and method_calls
             else None
-        ),
-        "tree_raw_target_call_count_lte_linear": (
-            tree_raw_calls <= linear_calls
-            if linear_calls and tree_raw_calls
+        )
+        checks[f"{method}_target_call_reduction_vs_target_only"] = (
+            round(1.0 - method_calls / target_calls, 6)
+            if target_calls and method_calls
             else None
-        ),
-        "tree_main_forward_ms_lte_linear": (
-            tree_main_forward_ms <= linear_forward_ms
-            if linear_forward_ms and tree_main_forward_ms
-            else None
-        ),
-        "tree_raw_forward_ms_lte_linear": (
-            tree_raw_forward_ms <= linear_forward_ms
-            if linear_forward_ms and tree_raw_forward_ms
-            else None
-        ),
-        "tree_http_total_ms_lte_linear": (
-            tree_http_ms <= linear_http_ms
-            if linear_http_ms and tree_http_ms
-            else None
-        ),
-        "tree_guard_overhead_present": bool(tree.get("tree_root_guard_event_count")),
-        "tree_corrective_fallback_present": bool(tree.get("tree_corrective_fallback_event_count")),
-        "tree_backend_fallback_present": bool(tree.get("tree_backend_fallback_event_count")),
-        "tree_call_reduction_vs_linear": None
-        if tree_main_call_reduction_vs_linear is None
-        else round(tree_main_call_reduction_vs_linear, 6),
-        "tree_main_call_reduction_vs_linear": None
-        if tree_main_call_reduction_vs_linear is None
-        else round(tree_main_call_reduction_vs_linear, 6),
-        "tree_raw_call_reduction_vs_linear": None
-        if tree_raw_call_reduction_vs_linear is None
-        else round(tree_raw_call_reduction_vs_linear, 6),
-        "tree_call_reduction_vs_unbatched_tree": None
-        if tree_call_reduction_vs_unbatched_tree is None
-        else round(tree_call_reduction_vs_unbatched_tree, 6),
+        )
+    checks.update(
+        {
         "specedge_matches_target_only": matches_target_only.get("specedge_pipeline"),
         "specedge_has_proactive_overlap": (
             float(specedge.get("overlap_ratio") or 0.0) > 0.0
@@ -2939,24 +3909,6 @@ def _theory_checks(
             if specedge
             else None
         ),
-        "specedge_main_target_call_count_lte_linear": (
-            specedge_main_calls <= linear_calls
-            if specedge and linear_calls and specedge_main_calls
-            else None
-        ),
-        "specedge_server_idle_gap_lt_stop_wait": (
-            specedge_server_idle_gap_ms < stop_wait_server_idle_gap_ms
-            if specedge and stop_wait_tree
-            else None
-        ),
-        "specedge_runtime_total_ms_lte_stop_wait": (
-            specedge_runtime_ms <= stop_wait_runtime_ms
-            if specedge and stop_wait_tree and specedge_runtime_ms and stop_wait_runtime_ms
-            else None
-        ),
-        "specedge_runtime_speedup_vs_stop_wait": None
-        if specedge_speedup_vs_stop_wait is None
-        else round(specedge_speedup_vs_stop_wait, 6),
         "specedge_tree_forward_batch_kind_recorded": (
             bool(specedge.get("tree_forward_batch_kinds"))
             if specedge
@@ -2972,15 +3924,34 @@ def _theory_checks(
             if specedge
             else None
         ),
-    }
+        "sled_async_queue_wait_observed": (
+            float(sled.get("queue_wait_total_ms") or 0.0) > 0.0
+            if sled
+            else None
+        ),
+        "dip_sd_solver_observed": (
+            int(dip_sd.get("dip_sd_solver_event_count") or 0) > 0
+            if dip_sd
+            else None
+        ),
+        "dip_sd_draft_ready_wait_observed": (
+            float(dip_sd.get("draft_ready_wait_total_ms") or 0.0) > 0.0
+            if dip_sd
+            else None
+        ),
+        }
+    )
+    return checks
 
 
 def _method_reproduction_report(
     method_results: dict[str, RuntimeRunResult],
     method_efficiency: dict[str, dict[str, Any]],
     matches_target_only: dict[str, bool | None],
+    correctness_evaluation: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Report original-method fidelity separately from optimization ideas."""
+    correctness_evaluation = dict(correctness_evaluation or {})
     report: dict[str, dict[str, Any]] = {}
     for method, metrics in method_efficiency.items():
         signals = _method_execution_signals(method_results.get(method))
@@ -2993,15 +3964,11 @@ def _method_reproduction_report(
                 "partial_or_missing": [],
                 "not_counted_as_original": [],
             }
-        elif method == "linear":
-            report[method] = _linear_reproduction_status(metrics, signals, matches_target_only.get(method))
-        elif method in {"tree", "tree_stop_wait"}:
-            report[method] = _tree_stop_wait_reproduction_status(metrics, signals, matches_target_only.get(method))
         elif method == "specedge_pipeline":
             report[method] = _specedge_reproduction_status(metrics, signals, matches_target_only.get(method))
         elif method == "dip_sd":
             report[method] = _dip_sd_reproduction_status(metrics, signals, matches_target_only.get(method))
-        elif method in {"sled", "sled_async"}:
+        elif method == "sled_async":
             report[method] = _sled_reproduction_status(metrics, signals, matches_target_only.get(method))
         else:
             report[method] = {
@@ -3013,6 +3980,13 @@ def _method_reproduction_report(
                 "not_counted_as_original": [],
                 "signals": signals,
             }
+        method_correctness = dict(correctness_evaluation.get(method) or {})
+        if method_correctness:
+            report[method]["correctness_gate"] = method_correctness.get("correctness_gate")
+            report[method]["correctness_gate_passed"] = method_correctness.get("correctness_gate_passed")
+            report[method]["single_run_token_match_required"] = method_correctness.get(
+                "single_run_token_match_required"
+            )
     return report
 
 
@@ -3048,47 +4022,6 @@ def _method_execution_signals(result: RuntimeRunResult | None) -> dict[str, Any]
         "scheduler_hints": scheduler_hints,
         "scheduler_plan_metadata": scheduler_plan_metadata,
         "phase_names": sorted(phases),
-    }
-
-
-def _linear_reproduction_status(
-    metrics: dict[str, Any],
-    signals: dict[str, Any],
-    matches_target_only: bool | None,
-) -> dict[str, Any]:
-    implemented = ["draft-then-verify linear speculative decoding"]
-    if _positive(metrics.get("main_target_forward_call_count")):
-        implemented.append("target verifies draft tokens")
-    return {
-        "reference_scope": "basic linear speculative decoding baseline",
-        "execution_mode": signals["execution_mode"],
-        "matches_target_only": matches_target_only,
-        "implemented": implemented,
-        "partial_or_missing": [],
-        "not_counted_as_original": [],
-        "signals": _compact_reproduction_signals(metrics, signals),
-    }
-
-
-def _tree_stop_wait_reproduction_status(
-    metrics: dict[str, Any],
-    signals: dict[str, Any],
-    matches_target_only: bool | None,
-) -> dict[str, Any]:
-    implemented = ["tree speculative decoding baseline"]
-    if _positive(metrics.get("tree_attention_event_count")):
-        implemented.append("tree attention verification")
-    if _positive(metrics.get("avg_verify_batch_size"), threshold=1.0):
-        implemented.append("server batch verification")
-    partial_or_missing = ["stop-wait baseline, not SpecEdge proactive pipeline"]
-    return {
-        "reference_scope": "tree stop-wait speculative decoding baseline",
-        "execution_mode": signals["execution_mode"],
-        "matches_target_only": matches_target_only,
-        "implemented": implemented,
-        "partial_or_missing": partial_or_missing,
-        "not_counted_as_original": [],
-        "signals": _compact_reproduction_signals(metrics, signals),
     }
 
 
@@ -3281,6 +4214,7 @@ def _compact_reproduction_signals(metrics: dict[str, Any], signals: dict[str, An
         "steady_state_prefetch_submit_count": metrics.get("steady_state_prefetch_submit_count"),
         "steady_state_prefetch_reused_draft_count": metrics.get("steady_state_prefetch_reused_draft_count"),
         "steady_state_prefetch_discard_count": metrics.get("steady_state_prefetch_discard_count"),
+        "draft_greedy_kv_cache_reuse_rate": metrics.get("draft_greedy_kv_cache_reuse_rate"),
         "scheduler_method_family": hints.get("method_family"),
         "joint_batch_assignment": hints.get("joint_batch_assignment"),
         "joint_draft_length": hints.get("joint_draft_length"),

@@ -13,6 +13,7 @@ from specplatform.verification.http_client import (
     TransportProfile,
 )
 from specplatform.verification.linear import LinearVerifier
+from specplatform.verification.sampling import SamplingConfig, SamplingLinearVerifier, speculative_sampling_verify_request
 from specplatform.verification.schema import (
     BatchVerifyItem,
     BatchVerifyRequest,
@@ -41,9 +42,12 @@ __all__ = [
     "LinearVerifier",
     "LinearVerifyRequest",
     "LinearVerifyResponse",
+    "SamplingConfig",
+    "SamplingLinearVerifier",
     "TreeVerifier",
     "TreeVerifyRequest",
     "TreeVerifyResponse",
     "TransportProfile",
     "VerifierBackend",
+    "speculative_sampling_verify_request",
 ]

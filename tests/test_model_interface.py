@@ -1,5 +1,6 @@
 """Step 1：真实 CausalLMRunner 接口的最小测试。"""
 
+import os
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -276,22 +277,22 @@ class CausalLMRunnerInterfaceTest(unittest.TestCase):
 
         outputs = runner.linear_verify_batch(
             [
-                LinearForwardInput(prefix_ids=[1, 2, 3], draft_tokens=[4, 5], allow_bonus=True),
-                LinearForwardInput(prefix_ids=[4, 5], draft_tokens=[6, 8], allow_bonus=True),
+                LinearForwardInput(prefix_ids=[1, 2, 3], draft_tokens=[4], allow_bonus=True),
+                LinearForwardInput(prefix_ids=[4, 5], draft_tokens=[6], allow_bonus=True),
             ]
         )
 
         self.assertEqual(batch_engine.reset_calls, 1)
         self.assertEqual(len(batch_engine.prefill_calls), 2)
         self.assertEqual(len(batch_engine.forward_calls), 1)
-        self.assertEqual(batch_engine.forward_calls[0]["input_ids"][0], (4, 5, 0, 0))
-        self.assertEqual(batch_engine.forward_calls[0]["input_ids"][1], (6, 8, 0, 0))
-        self.assertEqual(batch_engine.forward_calls[0]["position_ids"][0][:2], (3, 4))
-        self.assertEqual(batch_engine.forward_calls[0]["position_ids"][1][:2], (2, 3))
-        self.assertEqual(outputs[0].draft_target_tokens, [4, 5])
-        self.assertEqual(outputs[0].bonus_token, 6)
-        self.assertEqual(outputs[1].draft_target_tokens, [6, 7])
-        self.assertIsNone(outputs[1].bonus_token)
+        self.assertEqual(batch_engine.forward_calls[0]["input_ids"][0], (4,))
+        self.assertEqual(batch_engine.forward_calls[0]["input_ids"][1], (6,))
+        self.assertEqual(batch_engine.forward_calls[0]["position_ids"][0][:1], (3,))
+        self.assertEqual(batch_engine.forward_calls[0]["position_ids"][1][:1], (2,))
+        self.assertEqual(outputs[0].draft_target_tokens, [4])
+        self.assertEqual(outputs[0].bonus_token, 5)
+        self.assertEqual(outputs[1].draft_target_tokens, [6])
+        self.assertEqual(outputs[1].bonus_token, 7)
         self.assertEqual(outputs[0].metadata["linear_forward_batch_kind"], "linear_tree_attention_batch_qwen3_graph")
         self.assertNotEqual(outputs[0].metadata["linear_forward_batch_kind"], "linear_prefix_step_qwen3_graph")
         self.assertTrue(outputs[0].metadata["single_pass_linear_verify"])
@@ -300,6 +301,1218 @@ class CausalLMRunnerInterfaceTest(unittest.TestCase):
         self.assertTrue(outputs[0].metadata["cuda_graph"])
         self.assertEqual(outputs[0].metadata["target_forward_call_count"], 1)
         self.assertEqual(outputs[0].metadata["shared_forward_id"], outputs[1].metadata["shared_forward_id"])
+
+    def test_qwen3_graph_linear_verify_groups_mixed_draft_lengths(self) -> None:
+        """mixed-length linear batches are split before graph verification."""
+        import torch
+
+        class FakeLinearEngine:
+            def __init__(self) -> None:
+                self.reset_calls = 0
+                self.prefill_calls = 0
+                self.forward_calls = 0
+                self.forward_rows_calls = 0
+                self.forward_row_indices: list[list[int]] = []
+                self.forward_rows_calls = 0
+                self.forward_row_indices: list[list[int]] = []
+
+            def reset(self) -> None:
+                self.reset_calls += 1
+
+            def prefill(self, *, input_ids, position_ids, batch_idx, cache_seq_indices, attention_mask):
+                del position_ids, batch_idx, cache_seq_indices, attention_mask
+                self.prefill_calls += 1
+                tokens = [int(value) for value in input_ids[0].tolist()]
+                logits = torch.full((1, len(tokens), 64), -10.0, dtype=torch.float32)
+                for index, token_id in enumerate(tokens):
+                    logits[0, index, (token_id + 1) % 64] = 10.0
+                return logits
+
+            def forward(self, *, input_ids, position_ids, cache_batch_indices, cache_seq_indices, attention_mask):
+                del position_ids, cache_batch_indices, cache_seq_indices, attention_mask
+                self.forward_calls += 1
+                tokens = [int(value) for value in input_ids[0].tolist()]
+                logits = torch.full((1, len(tokens), 64), -10.0, dtype=torch.float32)
+                for index, token_id in enumerate(tokens):
+                    logits[0, index, (int(token_id) + 1) % 64] = 10.0
+                return logits
+
+        class FakeBatchGraphEngine:
+            _use_cuda_graphs = False
+
+            def __init__(self) -> None:
+                self.reset_calls = 0
+                self.prefill_calls = []
+                self.forward_calls = []
+
+            def reset(self) -> None:
+                self.reset_calls += 1
+
+            def prefill(self, *, input_ids, position_ids, batch_idx, cache_seq_indices, attention_mask):
+                del position_ids, cache_seq_indices, attention_mask
+                tokens = [int(value) for value in input_ids[0].tolist()]
+                self.prefill_calls.append({"batch_idx": int(batch_idx), "tokens": tuple(tokens)})
+                logits = torch.full((1, len(tokens), 64), -10.0, dtype=torch.float32)
+                logits[0, -1, (tokens[-1] + 1) % 64] = 10.0
+                return logits
+
+            def forward(self, *, input_ids, position_ids, cache_batch_indices, cache_seq_indices, attention_mask):
+                del position_ids, cache_batch_indices, cache_seq_indices, attention_mask
+                self.forward_calls.append(tuple(tuple(int(value) for value in row.tolist()) for row in input_ids))
+                logits = torch.full((*input_ids.shape, 64), -10.0, dtype=torch.float32)
+                for row_index, row in enumerate(input_ids):
+                    for node_index, token_id in enumerate(row.tolist()):
+                        logits[row_index, node_index, (int(token_id) + 1) % 64] = 10.0
+                return logits
+
+        engine = FakeLinearEngine()
+        batch_engine = FakeBatchGraphEngine()
+        runner = Qwen3GraphCausalLMRunner(
+            runner_id="graph",
+            tokenizer=SimpleNamespace(),
+            model=SimpleNamespace(dtype=torch.float32),
+            engine=engine,
+            batch_engine=batch_engine,
+            max_len=16,
+            max_graph_tokens=4,
+            max_graph_batch_size=3,
+            device="cpu",
+        )
+
+        outputs = runner.linear_verify_batch(
+            [
+                LinearForwardInput(prefix_ids=[1, 2], draft_tokens=[3], allow_bonus=True),
+                LinearForwardInput(prefix_ids=[10, 11], draft_tokens=[12, 13], allow_bonus=True),
+                LinearForwardInput(prefix_ids=[5, 6], draft_tokens=[7], allow_bonus=True),
+            ]
+        )
+
+        self.assertEqual(batch_engine.reset_calls, 1)
+        self.assertEqual(len(batch_engine.prefill_calls), 2)
+        self.assertEqual(len(batch_engine.forward_calls), 1)
+        self.assertEqual(batch_engine.forward_calls[0], ((3,), (7,)))
+        self.assertEqual(engine.reset_calls, 1)
+        self.assertEqual(engine.prefill_calls, 1)
+        self.assertEqual(engine.forward_calls, 0)
+        self.assertEqual(outputs[0].draft_target_tokens, [3])
+        self.assertEqual(outputs[0].bonus_token, 4)
+        self.assertEqual(outputs[1].draft_target_tokens, [12, 13])
+        self.assertEqual(outputs[1].bonus_token, 14)
+        self.assertEqual(outputs[2].draft_target_tokens, [7])
+        self.assertEqual(outputs[2].bonus_token, 8)
+        self.assertEqual(outputs[0].metadata["batch_index"], 0)
+        self.assertEqual(outputs[1].metadata["batch_index"], 1)
+        self.assertEqual(outputs[2].metadata["batch_index"], 2)
+        self.assertTrue(outputs[0].metadata["linear_forward_batch_grouped_by_draft_length"])
+        self.assertEqual(outputs[0].metadata["linear_forward_batch_group_count"], 2)
+        self.assertEqual(outputs[0].metadata["linear_forward_batch_group_size"], 2)
+        self.assertEqual(outputs[1].metadata["linear_forward_batch_group_size"], 1)
+
+    def test_qwen3_graph_linear_verify_explicit_prefix_batch_graph(self) -> None:
+        """Explicit prefix backend remains available for backend probes."""
+        import torch
+
+        class FakeLinearEngine:
+            def __init__(self) -> None:
+                self.reset_calls = 0
+                self.forward_calls = 0
+
+            def reset(self) -> None:
+                self.reset_calls += 1
+
+            def prefill(self, *, input_ids, position_ids, batch_idx, cache_seq_indices, attention_mask):
+                del position_ids, batch_idx, cache_seq_indices, attention_mask
+                tokens = [int(value) for value in input_ids[0].tolist()]
+                logits = torch.full((1, len(tokens), 64), -10.0, dtype=torch.float32)
+                logits[0, -1, (tokens[-1] + 1) % 64] = 10.0
+                return logits
+
+            def forward(self, *, input_ids, position_ids, cache_batch_indices, cache_seq_indices, attention_mask):
+                del position_ids, cache_batch_indices, cache_seq_indices, attention_mask
+                self.forward_calls += 1
+                tokens = [int(value) for value in input_ids[0].tolist()]
+                logits = torch.full((1, len(tokens), 64), -10.0, dtype=torch.float32)
+                for index, token_id in enumerate(tokens):
+                    logits[0, index, (int(token_id) + 1) % 64] = 10.0
+                return logits
+
+        class FakeBatchGraphEngine:
+            _use_cuda_graphs = False
+
+            def __init__(self) -> None:
+                self.reset_calls = 0
+                self.prefill_calls = 0
+                self.forward_calls = []
+
+            def reset(self) -> None:
+                self.reset_calls += 1
+
+            def prefill(self, *, input_ids, position_ids, batch_idx, cache_seq_indices, attention_mask):
+                del position_ids, cache_seq_indices, attention_mask
+                self.prefill_calls += 1
+                tokens = [int(value) for value in input_ids[0].tolist()]
+                logits = torch.full((1, len(tokens), 64), -10.0, dtype=torch.float32)
+                if int(batch_idx) == 0:
+                    logits[0, -1, 3] = 10.0
+                elif int(batch_idx) == 1:
+                    logits[0, -1, 12] = 10.0
+                else:
+                    raise AssertionError(f"unexpected batch row {batch_idx}")
+                return logits
+
+            def forward(self, *, input_ids, position_ids, cache_batch_indices, cache_seq_indices, attention_mask):
+                del position_ids, cache_batch_indices, cache_seq_indices
+                self.forward_calls.append(
+                    {
+                        "input_ids": tuple(tuple(int(value) for value in row.tolist()) for row in input_ids),
+                        "attention_mask": attention_mask.detach().cpu(),
+                    }
+                )
+                logits = torch.full((*input_ids.shape, 64), -10.0, dtype=torch.float32)
+                for row_index, row in enumerate(input_ids):
+                    for token_index, token_id in enumerate(row.tolist()):
+                        logits[row_index, token_index, (int(token_id) + 1) % 64] = 10.0
+                return logits
+
+        engine = FakeLinearEngine()
+        batch_engine = FakeBatchGraphEngine()
+        runner = Qwen3GraphCausalLMRunner(
+            runner_id="graph",
+            tokenizer=SimpleNamespace(),
+            model=SimpleNamespace(dtype=torch.float32),
+            engine=engine,
+            batch_engine=batch_engine,
+            max_len=16,
+            max_graph_tokens=4,
+            max_graph_batch_size=2,
+            device="cpu",
+        )
+
+        outputs = runner.linear_verify_batch(
+            [
+                LinearForwardInput(
+                    prefix_ids=[1, 2],
+                    draft_tokens=[3, 4],
+                    allow_bonus=True,
+                    metadata={"linear_verify_backend": "prefix"},
+                ),
+                LinearForwardInput(
+                    prefix_ids=[10, 11],
+                    draft_tokens=[12, 13],
+                    allow_bonus=True,
+                    metadata={"linear_verify_backend": "prefix"},
+                ),
+            ]
+        )
+
+        self.assertEqual(engine.reset_calls, 0)
+        self.assertEqual(engine.forward_calls, 0)
+        self.assertEqual(batch_engine.reset_calls, 1)
+        self.assertEqual(batch_engine.prefill_calls, 2)
+        self.assertEqual(len(batch_engine.forward_calls), 2)
+        self.assertEqual(batch_engine.forward_calls[0]["input_ids"], ((3,), (12,)))
+        self.assertEqual(batch_engine.forward_calls[1]["input_ids"], ((4,), (13,)))
+        mask = batch_engine.forward_calls[0]["attention_mask"]
+        self.assertEqual(mask[0, 0, 0, :4].tolist(), [1.0, 1.0, 1.0, 0.0])
+        self.assertEqual(mask[1, 0, 0, :4].tolist(), [1.0, 1.0, 1.0, 0.0])
+        self.assertEqual(outputs[0].draft_target_tokens, [3, 4])
+        self.assertEqual(outputs[0].bonus_token, 5)
+        self.assertEqual(outputs[1].draft_target_tokens, [12, 13])
+        self.assertEqual(outputs[1].bonus_token, 14)
+        self.assertEqual(outputs[0].metadata["linear_forward_batch_kind"], "linear_prefix_batch_qwen3_graph")
+        self.assertFalse(outputs[0].metadata["single_pass_linear_verify"])
+        self.assertTrue(outputs[0].metadata["step_batched_linear_verify"])
+        self.assertEqual(outputs[0].metadata["graph_decode_step_count"], 2)
+        self.assertEqual(outputs[0].metadata["shared_forward_id"], outputs[1].metadata["shared_forward_id"])
+
+    def test_qwen3_graph_linear_verify_single_request_uses_single_pass_graph(self) -> None:
+        """batch=1 的 linear verify 不需要绕到 batch tree attention 包装。"""
+        import torch
+
+        class FakeLinearEngine:
+            def __init__(self) -> None:
+                self.reset_calls = 0
+                self.prefill_calls = 0
+                self.forward_calls = 0
+
+            def reset(self) -> None:
+                self.reset_calls += 1
+
+            def prefill(self, *, input_ids, position_ids, batch_idx, cache_seq_indices, attention_mask):
+                del position_ids, batch_idx, cache_seq_indices, attention_mask
+                self.prefill_calls += 1
+                tokens = [int(value) for value in input_ids[0].tolist()]
+                logits = torch.full((1, len(tokens), 16), -10.0, dtype=torch.float32)
+                for index, token_id in enumerate(tokens):
+                    logits[0, index, (token_id + 1) % 16] = 10.0
+                return logits
+
+            def forward(self, *, input_ids, position_ids, cache_batch_indices, cache_seq_indices, attention_mask):
+                del position_ids, cache_batch_indices, cache_seq_indices, attention_mask
+                self.forward_calls += 1
+                tokens = [int(value) for value in input_ids[0].tolist()]
+                logits = torch.full((1, len(tokens), 16), -10.0, dtype=torch.float32)
+                for index, token_id in enumerate(tokens):
+                    logits[0, index, (token_id + 1) % 16] = 10.0
+                return logits
+
+        class ForbiddenBatchEngine:
+            def reset(self) -> None:
+                raise AssertionError("batch tree path should not run for one linear request")
+
+        engine = FakeLinearEngine()
+        runner = Qwen3GraphCausalLMRunner(
+            runner_id="graph",
+            tokenizer=SimpleNamespace(),
+            model=SimpleNamespace(dtype=torch.float32),
+            engine=engine,
+            batch_engine=ForbiddenBatchEngine(),
+            max_len=8,
+            max_graph_tokens=4,
+            max_graph_batch_size=2,
+            device="cpu",
+        )
+
+        outputs = runner.linear_verify_batch(
+            [LinearForwardInput(prefix_ids=[1, 2, 3], draft_tokens=[4, 5], allow_bonus=True)]
+        )
+
+        self.assertEqual(engine.reset_calls, 1)
+        self.assertEqual(engine.prefill_calls, 1)
+        self.assertEqual(engine.forward_calls, 0)
+        self.assertEqual(outputs[0].draft_target_tokens, [4, 5])
+        self.assertEqual(outputs[0].bonus_token, 6)
+        self.assertEqual(outputs[0].metadata["linear_forward_batch_kind"], "linear_full_prefill_qwen3_graph")
+        self.assertTrue(outputs[0].metadata["single_pass_linear_verify"])
+        self.assertTrue(outputs[0].metadata["full_prefill_linear_verify"])
+        self.assertFalse(outputs[0].metadata["cuda_graph"])
+
+    def test_qwen3_graph_linear_verify_single_request_can_use_batch_path(self) -> None:
+        """恢复历史 backend 时，单请求 linear verify 可显式走 batch/prefix path。"""
+        import torch
+
+        class ForbiddenSingleEngine:
+            def reset(self) -> None:
+                raise AssertionError("single-request batch path should not use the single engine")
+
+        class FakeBatchEngine:
+            _use_cuda_graphs = False
+
+            def __init__(self) -> None:
+                self.reset_calls = 0
+                self.prefill_calls = 0
+                self.forward_calls = 0
+                self.forward_rows_calls = 0
+                self.forward_row_indices: list[list[int]] = []
+
+            def reset(self) -> None:
+                self.reset_calls += 1
+
+            def prefill(self, *, input_ids, position_ids, batch_idx, cache_seq_indices, attention_mask):
+                del position_ids, batch_idx, cache_seq_indices, attention_mask
+                self.prefill_calls += 1
+                tokens = [int(value) for value in input_ids[0].tolist()]
+                logits = torch.full((1, len(tokens), 32), -10.0, dtype=torch.float32)
+                logits[0, -1, (tokens[-1] + 1) % 32] = 10.0
+                return logits
+
+            def forward(self, *, input_ids, position_ids, cache_batch_indices, cache_seq_indices, attention_mask):
+                del position_ids, cache_batch_indices, cache_seq_indices, attention_mask
+                self.forward_calls += 1
+                batch_size, token_count = input_ids.shape
+                logits = torch.full((batch_size, token_count, 32), -10.0, dtype=torch.float32)
+                for row_index in range(batch_size):
+                    for token_index in range(token_count):
+                        token_id = int(input_ids[row_index, token_index].item())
+                        logits[row_index, token_index, (token_id + 1) % 32] = 10.0
+                return logits
+
+            def forward_rows(self, *, input_ids, position_ids, row_indices, cache_seq_indices, attention_mask):
+                self.forward_rows_calls += 1
+                self.forward_row_indices.append([int(row) for row in row_indices.cpu().tolist()])
+                return self.forward(
+                    input_ids=input_ids,
+                    position_ids=position_ids,
+                    cache_batch_indices=None,
+                    cache_seq_indices=cache_seq_indices,
+                    attention_mask=attention_mask,
+                )
+
+        batch_engine = FakeBatchEngine()
+        runner = Qwen3GraphCausalLMRunner(
+            runner_id="graph",
+            tokenizer=SimpleNamespace(pad_token_id=0),
+            model=SimpleNamespace(dtype=torch.float32),
+            engine=ForbiddenSingleEngine(),
+            batch_engine=batch_engine,
+            max_len=16,
+            max_graph_tokens=4,
+            max_graph_batch_size=2,
+            device="cpu",
+        )
+
+        with patch.dict("os.environ", {"SPECPLATFORM_QWEN3_GRAPH_LINEAR_SINGLE_REQUEST_BATCH_PATH": "1"}):
+            outputs = runner.linear_verify_batch(
+                [LinearForwardInput(prefix_ids=[1, 2, 3], draft_tokens=[4, 5], allow_bonus=True)]
+            )
+
+        self.assertEqual(batch_engine.reset_calls, 1)
+        self.assertEqual(batch_engine.prefill_calls, 1)
+        self.assertGreater(batch_engine.forward_calls, 0)
+        self.assertGreater(batch_engine.forward_rows_calls, 0)
+        self.assertEqual(batch_engine.forward_row_indices, [[0], [0]])
+        self.assertEqual(outputs[0].draft_target_tokens, [4, 5])
+        self.assertEqual(outputs[0].bonus_token, 6)
+        self.assertEqual(outputs[0].metadata["linear_forward_batch_kind"], "linear_prefix_batch_qwen3_graph")
+        self.assertTrue(outputs[0].metadata["linear_forward_batch_grouped_by_draft_length"])
+        self.assertTrue(outputs[0].metadata["linear_prefix_batch_compact_forward"])
+
+    def test_qwen3_graph_linear_verify_can_reuse_target_session_cache(self) -> None:
+        """SLED/DIP-SD linear verify should stay on the continuous target decode track."""
+        import torch
+
+        class FakeLinearEngine:
+            def __init__(self) -> None:
+                self.reset_calls = 0
+                self.prefill_calls = 0
+                self.forward_calls = 0
+
+            def reset(self) -> None:
+                self.reset_calls += 1
+
+            def prefill(self, *, input_ids, position_ids, batch_idx, cache_seq_indices, attention_mask):
+                del position_ids, batch_idx, cache_seq_indices, attention_mask
+                self.prefill_calls += 1
+                tokens = [int(value) for value in input_ids[0].tolist()]
+                logits = torch.full((1, len(tokens), 16), -10.0, dtype=torch.float32)
+                for index, token_id in enumerate(tokens):
+                    logits[0, index, (token_id + 1) % 16] = 10.0
+                return logits
+
+            def forward(self, *, input_ids, position_ids, cache_batch_indices, cache_seq_indices, attention_mask):
+                del position_ids, cache_batch_indices, cache_seq_indices, attention_mask
+                self.forward_calls += 1
+                token_id = int(input_ids[0, -1].item())
+                logits = torch.full((1, 1, 16), -10.0, dtype=torch.float32)
+                logits[0, 0, (token_id + 1) % 16] = 10.0
+                return logits
+
+        engine = FakeLinearEngine()
+        runner = Qwen3GraphCausalLMRunner(
+            runner_id="graph",
+            tokenizer=SimpleNamespace(),
+            model=SimpleNamespace(dtype=torch.float32),
+            engine=engine,
+            max_len=16,
+            max_graph_tokens=4,
+            device="cpu",
+        )
+
+        first = runner.linear_verify_batch(
+            [
+                LinearForwardInput(
+                    prefix_ids=[1, 2, 3],
+                    draft_tokens=[4],
+                    allow_bonus=True,
+                    metadata={"request_id": "req-a", "proposal_id": "p0"},
+                )
+            ]
+        )[0]
+        second = runner.linear_verify_batch(
+            [
+                LinearForwardInput(
+                    prefix_ids=[1, 2, 3, 4, 5],
+                    draft_tokens=[6],
+                    allow_bonus=True,
+                    metadata={"request_id": "req-a", "proposal_id": "p1"},
+                )
+            ]
+        )[0]
+
+        self.assertEqual(engine.reset_calls, 1)
+        self.assertEqual(engine.prefill_calls, 1)
+        self.assertEqual(first.draft_target_tokens, [4])
+        self.assertEqual(first.bonus_token, 5)
+        self.assertEqual(second.draft_target_tokens, [6])
+        self.assertEqual(second.bonus_token, 7)
+        self.assertTrue(second.metadata["target_session_cache_reused"])
+        self.assertEqual(second.metadata["linear_forward_batch_kind"], "linear_target_session_qwen3_graph")
+
+    def test_qwen3_graph_linear_batch_verify_reuses_per_request_rows(self) -> None:
+        """Batched SLED verify should keep one continuous target row per request."""
+        import torch
+
+        class ForbiddenSingleEngine:
+            def reset(self) -> None:
+                raise AssertionError("batched linear session verify should not use the single engine")
+
+        class FakeBatchEngine:
+            _use_cuda_graphs = False
+
+            def __init__(self) -> None:
+                self.prefill_calls = 0
+                self.forward_calls = 0
+                self.forward_rows_calls = 0
+                self.forward_row_indices: list[list[int]] = []
+                self.removed_rows: list[int] = []
+
+            def reset(self) -> None:
+                raise AssertionError("batch session verify should not reset all rows between batches")
+
+            def remove_requests(self, rows) -> None:
+                self.removed_rows.extend(int(row) for row in rows.cpu().tolist())
+
+            def prefill(self, *, input_ids, position_ids, batch_idx, cache_seq_indices, attention_mask):
+                del position_ids, batch_idx, cache_seq_indices, attention_mask
+                self.prefill_calls += 1
+                tokens = [int(value) for value in input_ids[0].tolist()]
+                logits = torch.full((1, len(tokens), 32), -10.0, dtype=torch.float32)
+                for index, token_id in enumerate(tokens):
+                    logits[0, index, (token_id + 1) % 32] = 10.0
+                return logits
+
+            def forward(self, *, input_ids, position_ids, cache_batch_indices, cache_seq_indices, attention_mask):
+                del position_ids, cache_batch_indices, cache_seq_indices, attention_mask
+                self.forward_calls += 1
+                batch_size, token_count = input_ids.shape
+                logits = torch.full((batch_size, token_count, 32), -10.0, dtype=torch.float32)
+                for row_index in range(batch_size):
+                    for token_index in range(token_count):
+                        token_id = int(input_ids[row_index, token_index].item())
+                        logits[row_index, token_index, (token_id + 1) % 32] = 10.0
+                return logits
+
+            def forward_rows(self, *, input_ids, position_ids, row_indices, cache_seq_indices, attention_mask):
+                self.forward_rows_calls += 1
+                self.forward_row_indices.append([int(row) for row in row_indices.cpu().tolist()])
+                return self.forward(
+                    input_ids=input_ids,
+                    position_ids=position_ids,
+                    cache_batch_indices=None,
+                    cache_seq_indices=cache_seq_indices,
+                    attention_mask=attention_mask,
+                )
+
+        batch_engine = FakeBatchEngine()
+        runner = Qwen3GraphCausalLMRunner(
+            runner_id="graph",
+            tokenizer=SimpleNamespace(pad_token_id=0),
+            model=SimpleNamespace(dtype=torch.float32),
+            engine=ForbiddenSingleEngine(),
+            batch_engine=batch_engine,
+            max_len=32,
+            max_graph_tokens=4,
+            max_graph_batch_size=2,
+            device="cpu",
+        )
+
+        first = runner.linear_verify_batch(
+            [
+                LinearForwardInput(
+                    prefix_ids=[1, 2, 3],
+                    draft_tokens=[4],
+                    allow_bonus=True,
+                    metadata={"request_id": "req-a", "proposal_id": "p0"},
+                ),
+                LinearForwardInput(
+                    prefix_ids=[7, 8],
+                    draft_tokens=[9],
+                    allow_bonus=False,
+                    metadata={"request_id": "req-b", "proposal_id": "p1"},
+                ),
+            ]
+        )
+        second = runner.linear_verify_batch(
+            [
+                LinearForwardInput(
+                    prefix_ids=[1, 2, 3, 4, 5],
+                    draft_tokens=[6],
+                    allow_bonus=True,
+                    metadata={"request_id": "req-a", "proposal_id": "p2"},
+                ),
+                LinearForwardInput(
+                    prefix_ids=[7, 8, 9],
+                    draft_tokens=[10],
+                    allow_bonus=False,
+                    metadata={"request_id": "req-b", "proposal_id": "p3"},
+                ),
+            ]
+        )
+        third = runner.linear_verify_batch(
+            [
+                LinearForwardInput(
+                    prefix_ids=[1, 2, 3, 4, 5, 6, 7],
+                    draft_tokens=[8],
+                    allow_bonus=False,
+                    metadata={"request_id": "req-a", "proposal_id": "p4"},
+                ),
+            ]
+        )
+
+        self.assertEqual(batch_engine.prefill_calls, 2)
+        self.assertEqual(first[0].draft_target_tokens, [4])
+        self.assertEqual(first[0].bonus_token, 5)
+        self.assertEqual(first[1].draft_target_tokens, [9])
+        self.assertIsNone(first[1].bonus_token)
+        self.assertEqual(second[0].draft_target_tokens, [6])
+        self.assertEqual(second[0].bonus_token, 7)
+        self.assertEqual(second[1].draft_target_tokens, [10])
+        self.assertTrue(second[0].metadata["target_session_cache_reused"])
+        self.assertTrue(second[1].metadata["target_session_cache_reused"])
+        self.assertEqual(second[0].metadata["linear_forward_batch_kind"], "linear_target_batch_session_qwen3_graph")
+        self.assertEqual(second[1].metadata["target_session_cache_row_index"], 1)
+        self.assertEqual(third[0].draft_target_tokens, [8])
+        self.assertTrue(third[0].metadata["target_session_cache_reused"])
+        self.assertEqual(third[0].metadata["linear_forward_batch_kind"], "linear_target_batch_session_qwen3_graph")
+        self.assertEqual(batch_engine.forward_calls, batch_engine.forward_rows_calls)
+        self.assertIn([0], batch_engine.forward_row_indices)
+        self.assertIn([1], batch_engine.forward_row_indices)
+        self.assertTrue(all(max(rows) <= 1 for rows in batch_engine.forward_row_indices))
+
+    def test_qwen3_graph_linear_verify_backend_metadata_can_force_prefix_batch(self) -> None:
+        """Diagnostic legacy-fast replay can bypass request-id session routing explicitly."""
+        import torch
+
+        class ForbiddenSingleEngine:
+            def reset(self) -> None:
+                raise AssertionError("prefix batch verify should not use the single session engine")
+
+        class FakeBatchEngine:
+            _use_cuda_graphs = False
+
+            def __init__(self) -> None:
+                self.reset_calls = 0
+                self.prefill_calls = 0
+                self.forward_calls = 0
+                self.forward_rows_calls = 0
+
+            def reset(self) -> None:
+                self.reset_calls += 1
+
+            def prefill(self, *, input_ids, position_ids, batch_idx, cache_seq_indices, attention_mask):
+                del position_ids, batch_idx, cache_seq_indices, attention_mask
+                self.prefill_calls += 1
+                tokens = [int(value) for value in input_ids[0].tolist()]
+                logits = torch.full((1, len(tokens), 64), -10.0, dtype=torch.float32)
+                logits[0, -1, (tokens[-1] + 1) % 64] = 10.0
+                return logits
+
+            def forward(self, *, input_ids, position_ids, cache_batch_indices, cache_seq_indices, attention_mask):
+                del position_ids, cache_batch_indices, cache_seq_indices, attention_mask
+                self.forward_calls += 1
+                batch_size, token_count = input_ids.shape
+                logits = torch.full((batch_size, token_count, 64), -10.0, dtype=torch.float32)
+                for row_index in range(batch_size):
+                    for token_index in range(token_count):
+                        token_id = int(input_ids[row_index, token_index].item())
+                        logits[row_index, token_index, (token_id + 1) % 64] = 10.0
+                return logits
+
+            def forward_rows(self, *, input_ids, position_ids, row_indices, cache_seq_indices, attention_mask):
+                self.forward_rows_calls += 1
+                return self.forward(
+                    input_ids=input_ids,
+                    position_ids=position_ids,
+                    cache_batch_indices=None,
+                    cache_seq_indices=cache_seq_indices,
+                    attention_mask=attention_mask,
+                )
+
+        batch_engine = FakeBatchEngine()
+        runner = Qwen3GraphCausalLMRunner(
+            runner_id="graph",
+            tokenizer=SimpleNamespace(pad_token_id=0),
+            model=SimpleNamespace(dtype=torch.float32),
+            engine=ForbiddenSingleEngine(),
+            batch_engine=batch_engine,
+            max_len=32,
+            max_graph_tokens=4,
+            max_graph_batch_size=2,
+            device="cpu",
+        )
+
+        outputs = runner.linear_verify_batch(
+            [
+                LinearForwardInput(
+                    prefix_ids=[1, 2, 3],
+                    draft_tokens=[4, 5],
+                    allow_bonus=True,
+                    metadata={
+                        "request_id": "req-a",
+                        "proposal_id": "p0",
+                        "linear_verify_backend": "prefix",
+                    },
+                ),
+                LinearForwardInput(
+                    prefix_ids=[7, 8, 9],
+                    draft_tokens=[10, 11],
+                    allow_bonus=True,
+                    metadata={
+                        "request_id": "req-b",
+                        "proposal_id": "p1",
+                        "linear_verify_backend": "prefix",
+                    },
+                ),
+            ]
+        )
+
+        self.assertEqual(batch_engine.reset_calls, 1)
+        self.assertEqual(batch_engine.prefill_calls, 2)
+        self.assertGreater(batch_engine.forward_calls, 0)
+        self.assertGreater(batch_engine.forward_rows_calls, 0)
+        self.assertEqual({output.metadata["linear_forward_batch_kind"] for output in outputs}, {"linear_prefix_batch_qwen3_graph"})
+        self.assertEqual({output.metadata["linear_prefix_batch_compact_forward"] for output in outputs}, {True})
+
+    def test_qwen3_graph_linear_verify_backend_metadata_can_force_full_prefill(self) -> None:
+        """Explicit full-prefill keeps block verification even when target session env is enabled."""
+        import torch
+
+        class FakeLinearEngine:
+            def __init__(self) -> None:
+                self.reset_calls = 0
+                self.prefill_calls = 0
+                self.forward_calls = 0
+
+            def reset(self) -> None:
+                self.reset_calls += 1
+
+            def prefill(self, *, input_ids, position_ids, batch_idx, cache_seq_indices, attention_mask):
+                del position_ids, batch_idx, cache_seq_indices, attention_mask
+                self.prefill_calls += 1
+                logits = torch.full((*input_ids.shape, 64), -10.0, dtype=torch.float32)
+                for row_index, row in enumerate(input_ids):
+                    for token_index, token_id in enumerate(row.tolist()):
+                        logits[row_index, token_index, (int(token_id) + 1) % 64] = 10.0
+                return logits
+
+            def forward(self, **kwargs):
+                del kwargs
+                self.forward_calls += 1
+                raise AssertionError("full-prefill linear verify should not use session decode")
+
+        engine = FakeLinearEngine()
+        runner = Qwen3GraphCausalLMRunner(
+            runner_id="graph",
+            tokenizer=SimpleNamespace(),
+            model=SimpleNamespace(dtype=torch.float32),
+            engine=engine,
+            batch_engine=None,
+            max_len=16,
+            max_graph_tokens=4,
+            max_graph_batch_size=1,
+            device="cpu",
+        )
+
+        with patch.dict(
+            os.environ,
+            {
+                "SPECPLATFORM_QWEN3_GRAPH_LINEAR_SESSION_VERIFY": "1",
+                "SPECPLATFORM_QWEN3_GRAPH_LINEAR_BATCH_SESSION_VERIFY": "1",
+            },
+            clear=False,
+        ):
+            outputs = runner.linear_verify_batch(
+                [
+                    LinearForwardInput(
+                        prefix_ids=[1, 2],
+                        draft_tokens=[3, 4],
+                        allow_bonus=True,
+                        metadata={
+                            "request_id": "req-a",
+                            "proposal_id": "p0",
+                            "linear_verify_backend": "full_prefill",
+                        },
+                    )
+                ]
+            )
+
+        self.assertEqual(engine.reset_calls, 1)
+        self.assertEqual(engine.prefill_calls, 1)
+        self.assertEqual(engine.forward_calls, 0)
+        self.assertEqual(outputs[0].draft_target_tokens, [3, 4])
+        self.assertEqual(outputs[0].bonus_token, 5)
+        self.assertEqual(outputs[0].metadata["linear_forward_batch_kind"], "linear_full_prefill_qwen3_graph")
+        self.assertTrue(outputs[0].metadata["full_prefill_linear_verify"])
+        self.assertNotIn("linear_session_verify", outputs[0].metadata)
+
+    def test_qwen3_graph_linear_verify_backend_full_prefill_bypasses_batch_tree_path(self) -> None:
+        """Full-prefill mode must not silently route multi-request batches to tree attention."""
+        import torch
+
+        class FakeLinearEngine:
+            def __init__(self) -> None:
+                self.reset_calls = 0
+                self.prefill_calls = 0
+
+            def reset(self) -> None:
+                self.reset_calls += 1
+
+            def prefill(self, *, input_ids, position_ids, batch_idx, cache_seq_indices, attention_mask):
+                del position_ids, batch_idx, cache_seq_indices, attention_mask
+                self.prefill_calls += 1
+                logits = torch.full((*input_ids.shape, 128), -10.0, dtype=torch.float32)
+                for row_index, row in enumerate(input_ids):
+                    for token_index, token_id in enumerate(row.tolist()):
+                        logits[row_index, token_index, (int(token_id) + 1) % 128] = 10.0
+                return logits
+
+            def forward(self, **kwargs):
+                del kwargs
+                raise AssertionError("full-prefill batch verify should not use session decode")
+
+        class ForbiddenBatchEngine:
+            _use_cuda_graphs = False
+
+            def reset(self) -> None:
+                raise AssertionError("full-prefill batch verify should not use batch tree attention")
+
+            def prefill(self, **kwargs):
+                del kwargs
+                raise AssertionError("full-prefill batch verify should not use batch prefill")
+
+            def forward(self, **kwargs):
+                del kwargs
+                raise AssertionError("full-prefill batch verify should not use batch forward")
+
+            def forward_rows(self, **kwargs):
+                del kwargs
+                raise AssertionError("full-prefill batch verify should not use batch forward_rows")
+
+        engine = FakeLinearEngine()
+        runner = Qwen3GraphCausalLMRunner(
+            runner_id="graph",
+            tokenizer=SimpleNamespace(),
+            model=SimpleNamespace(dtype=torch.float32),
+            engine=engine,
+            batch_engine=ForbiddenBatchEngine(),
+            max_len=16,
+            max_graph_tokens=4,
+            max_graph_batch_size=2,
+            device="cpu",
+        )
+
+        with patch.dict(
+            os.environ,
+            {
+                "SPECPLATFORM_QWEN3_GRAPH_LINEAR_SESSION_VERIFY": "1",
+                "SPECPLATFORM_QWEN3_GRAPH_LINEAR_BATCH_SESSION_VERIFY": "1",
+            },
+            clear=False,
+        ):
+            outputs = runner.linear_verify_batch(
+                [
+                    LinearForwardInput(
+                        prefix_ids=[1, 2],
+                        draft_tokens=[3],
+                        allow_bonus=True,
+                        metadata={"request_id": "req-a", "linear_verify_backend": "full_prefill"},
+                    ),
+                    LinearForwardInput(
+                        prefix_ids=[7, 8],
+                        draft_tokens=[9],
+                        allow_bonus=True,
+                        metadata={"request_id": "req-b", "linear_verify_backend": "full_prefill"},
+                    ),
+                ]
+            )
+
+        self.assertEqual(engine.prefill_calls, 2)
+        self.assertEqual(engine.reset_calls, 2)
+        self.assertEqual([output.metadata["linear_forward_batch_kind"] for output in outputs], [
+            "linear_full_prefill_qwen3_graph",
+            "linear_full_prefill_qwen3_graph",
+        ])
+        self.assertEqual(outputs[0].draft_target_tokens, [3])
+        self.assertEqual(outputs[0].bonus_token, 4)
+        self.assertEqual(outputs[1].draft_target_tokens, [9])
+        self.assertEqual(outputs[1].bonus_token, 10)
+
+    def test_qwen3_graph_linear_verify_backend_session_block_keeps_single_request_fast_path(self) -> None:
+        """Session-block mode should use the target-session block verifier for one request."""
+        import torch
+
+        class FakeLinearEngine:
+            def __init__(self) -> None:
+                self.reset_calls = 0
+                self.prefill_calls = 0
+                self.forward_calls = 0
+
+            def reset(self) -> None:
+                self.reset_calls += 1
+
+            def prefill(self, *, input_ids, position_ids, batch_idx, cache_seq_indices, attention_mask):
+                del position_ids, batch_idx, cache_seq_indices, attention_mask
+                self.prefill_calls += 1
+                logits = torch.full((*input_ids.shape, 128), -10.0, dtype=torch.float32)
+                for row_index, row in enumerate(input_ids):
+                    for token_index, token_id in enumerate(row.tolist()):
+                        logits[row_index, token_index, (int(token_id) + 1) % 128] = 10.0
+                return logits
+
+            def forward(self, *, input_ids, position_ids, cache_batch_indices, cache_seq_indices, attention_mask):
+                del position_ids, cache_batch_indices, cache_seq_indices, attention_mask
+                self.forward_calls += 1
+                logits = torch.full((*input_ids.shape, 128), -10.0, dtype=torch.float32)
+                for row_index, row in enumerate(input_ids):
+                    for token_index, token_id in enumerate(row.tolist()):
+                        logits[row_index, token_index, (int(token_id) + 1) % 128] = 10.0
+                return logits
+
+        engine = FakeLinearEngine()
+        runner = Qwen3GraphCausalLMRunner(
+            runner_id="graph",
+            tokenizer=SimpleNamespace(),
+            model=SimpleNamespace(dtype=torch.float32),
+            engine=engine,
+            batch_engine=None,
+            max_len=16,
+            max_graph_tokens=4,
+            max_graph_batch_size=1,
+            device="cpu",
+        )
+
+        outputs = runner.linear_verify_batch(
+            [
+                LinearForwardInput(
+                    prefix_ids=[1, 2],
+                    draft_tokens=[3, 4],
+                    allow_bonus=True,
+                    metadata={"request_id": "req-a", "linear_verify_backend": "session_block"},
+                )
+            ]
+        )
+
+        self.assertEqual(engine.reset_calls, 1)
+        self.assertEqual(engine.prefill_calls, 1)
+        self.assertEqual(engine.forward_calls, 2)
+        self.assertEqual(outputs[0].draft_target_tokens, [3, 4])
+        self.assertEqual(outputs[0].bonus_token, 5)
+        self.assertEqual(outputs[0].metadata["linear_forward_batch_kind"], "linear_target_session_block_qwen3_graph")
+        self.assertTrue(outputs[0].metadata["linear_session_block_verify"])
+        self.assertFalse(outputs[0].metadata["full_prefill_linear_verify"])
+
+    def test_qwen3_graph_linear_verify_backend_session_block_batch_falls_back_to_full_prefill(self) -> None:
+        """Session-block is a single-request optimization; batches keep block full-prefill verify."""
+        import torch
+
+        class FakeLinearEngine:
+            def __init__(self) -> None:
+                self.reset_calls = 0
+                self.prefill_calls = 0
+                self.forward_calls = 0
+
+            def reset(self) -> None:
+                self.reset_calls += 1
+
+            def prefill(self, *, input_ids, position_ids, batch_idx, cache_seq_indices, attention_mask):
+                del position_ids, batch_idx, cache_seq_indices, attention_mask
+                self.prefill_calls += 1
+                logits = torch.full((*input_ids.shape, 128), -10.0, dtype=torch.float32)
+                for row_index, row in enumerate(input_ids):
+                    for token_index, token_id in enumerate(row.tolist()):
+                        logits[row_index, token_index, (int(token_id) + 1) % 128] = 10.0
+                return logits
+
+            def forward(self, **kwargs):
+                del kwargs
+                self.forward_calls += 1
+                raise AssertionError("multi-request session-block fallback should not use session decode")
+
+        class ForbiddenBatchEngine:
+            _use_cuda_graphs = False
+
+            def reset(self) -> None:
+                raise AssertionError("multi-request session-block fallback should not use batch tree attention")
+
+            def prefill(self, **kwargs):
+                del kwargs
+                raise AssertionError("multi-request session-block fallback should not use batch prefill")
+
+            def forward(self, **kwargs):
+                del kwargs
+                raise AssertionError("multi-request session-block fallback should not use batch forward")
+
+            def forward_rows(self, **kwargs):
+                del kwargs
+                raise AssertionError("multi-request session-block fallback should not use batch forward_rows")
+
+        engine = FakeLinearEngine()
+        runner = Qwen3GraphCausalLMRunner(
+            runner_id="graph",
+            tokenizer=SimpleNamespace(),
+            model=SimpleNamespace(dtype=torch.float32),
+            engine=engine,
+            batch_engine=ForbiddenBatchEngine(),
+            max_len=16,
+            max_graph_tokens=4,
+            max_graph_batch_size=2,
+            device="cpu",
+        )
+
+        outputs = runner.linear_verify_batch(
+            [
+                LinearForwardInput(
+                    prefix_ids=[1, 2],
+                    draft_tokens=[3],
+                    allow_bonus=True,
+                    metadata={"request_id": "req-a", "linear_verify_backend": "session_block"},
+                ),
+                LinearForwardInput(
+                    prefix_ids=[7, 8],
+                    draft_tokens=[9],
+                    allow_bonus=True,
+                    metadata={"request_id": "req-b", "linear_verify_backend": "session_block"},
+                ),
+            ]
+        )
+
+        self.assertEqual(engine.reset_calls, 2)
+        self.assertEqual(engine.prefill_calls, 2)
+        self.assertEqual(engine.forward_calls, 0)
+        self.assertEqual([output.metadata["linear_forward_batch_kind"] for output in outputs], [
+            "linear_full_prefill_qwen3_graph",
+            "linear_full_prefill_qwen3_graph",
+        ])
+        self.assertEqual(outputs[0].draft_target_tokens, [3])
+        self.assertEqual(outputs[0].bonus_token, 4)
+        self.assertEqual(outputs[1].draft_target_tokens, [9])
+        self.assertEqual(outputs[1].bonus_token, 10)
+        self.assertNotIn("linear_session_block_verify", outputs[0].metadata)
+
+    def test_qwen3_graph_linear_prefix_batch_decode_uses_active_rows(self) -> None:
+        """Prefix batch decode should not write padding tokens into inactive cache rows."""
+        import torch
+
+        class ForbiddenSingleEngine:
+            def reset(self) -> None:
+                raise AssertionError("prefix batch verify should not use the single session engine")
+
+        class FakeBatchEngine:
+            _use_cuda_graphs = False
+
+            def __init__(self) -> None:
+                self.reset_calls = 0
+                self.forward_calls = 0
+                self.forward_rows_calls = 0
+                self.forward_row_indices: list[list[int]] = []
+
+            def reset(self) -> None:
+                self.reset_calls += 1
+
+            def prefill(self, *, input_ids, position_ids, batch_idx, cache_seq_indices, attention_mask):
+                del position_ids, batch_idx, cache_seq_indices, attention_mask
+                tokens = [int(value) for value in input_ids[0].tolist()]
+                logits = torch.full((1, len(tokens), 128), -10.0, dtype=torch.float32)
+                logits[0, -1, (tokens[-1] + 1) % 128] = 10.0
+                return logits
+
+            def forward(self, *, input_ids, position_ids, cache_batch_indices, cache_seq_indices, attention_mask):
+                del position_ids, cache_batch_indices, cache_seq_indices, attention_mask
+                self.forward_calls += 1
+                batch_size, token_count = input_ids.shape
+                logits = torch.full((batch_size, token_count, 128), -10.0, dtype=torch.float32)
+                for row_index in range(batch_size):
+                    token_id = int(input_ids[row_index, 0].item())
+                    logits[row_index, 0, (token_id + 1) % 128] = 10.0
+                return logits
+
+            def forward_rows(self, *, input_ids, position_ids, row_indices, cache_seq_indices, attention_mask):
+                self.forward_rows_calls += 1
+                self.forward_row_indices.append([int(row) for row in row_indices.cpu().tolist()])
+                return self.forward(
+                    input_ids=input_ids,
+                    position_ids=position_ids,
+                    cache_batch_indices=None,
+                    cache_seq_indices=cache_seq_indices,
+                    attention_mask=attention_mask,
+                )
+
+        batch_engine = FakeBatchEngine()
+        runner = Qwen3GraphCausalLMRunner(
+            runner_id="graph",
+            tokenizer=SimpleNamespace(pad_token_id=0),
+            model=SimpleNamespace(dtype=torch.float32),
+            engine=ForbiddenSingleEngine(),
+            batch_engine=batch_engine,
+            max_len=32,
+            max_graph_tokens=4,
+            max_graph_batch_size=2,
+            device="cpu",
+        )
+
+        outputs = runner.linear_verify_batch(
+            [
+                LinearForwardInput(
+                    prefix_ids=[1, 2, 3],
+                    draft_tokens=[4, 5],
+                    allow_bonus=True,
+                    metadata={"linear_verify_backend": "prefix"},
+                ),
+                LinearForwardInput(
+                    prefix_ids=[7, 8, 9],
+                    draft_tokens=[10, 99],
+                    allow_bonus=True,
+                    metadata={"linear_verify_backend": "prefix"},
+                ),
+            ]
+        )
+
+        self.assertEqual(batch_engine.forward_row_indices, [[0, 1], [0]])
+        self.assertEqual(outputs[0].draft_target_tokens, [4, 5])
+        self.assertEqual(outputs[0].bonus_token, 6)
+        self.assertEqual(outputs[1].draft_target_tokens, [10, 11])
+        self.assertIsNone(outputs[1].bonus_token)
+        self.assertEqual({tuple(output.metadata["linear_prefix_batch_decode_active_sizes"]) for output in outputs}, {(2, 1)})
+
+    def test_qwen3_graph_linear_batch_session_group_size_two_matches_exact_group_size_one(self) -> None:
+        """Multi-row session commits must be token-equivalent to the safe one-row exact path."""
+        import torch
+
+        class ForbiddenSingleEngine:
+            def reset(self) -> None:
+                raise AssertionError("batched linear session verify should not use the single engine")
+
+        class FakeBatchEngine:
+            _use_cuda_graphs = False
+
+            def __init__(self) -> None:
+                self.prefill_calls = 0
+                self.forward_calls = 0
+                self.forward_rows_calls = 0
+                self.forward_row_indices: list[list[int]] = []
+
+            def reset(self) -> None:
+                raise AssertionError("batch session verify should not reset all rows between batches")
+
+            def remove_requests(self, rows) -> None:
+                del rows
+
+            def prefill(self, *, input_ids, position_ids, batch_idx, cache_seq_indices, attention_mask):
+                del position_ids, batch_idx, cache_seq_indices, attention_mask
+                self.prefill_calls += 1
+                tokens = [int(value) for value in input_ids[0].tolist()]
+                logits = torch.full((1, len(tokens), 64), -10.0, dtype=torch.float32)
+                for index, token_id in enumerate(tokens):
+                    logits[0, index, (token_id + 1) % 64] = 10.0
+                return logits
+
+            def forward(self, *, input_ids, position_ids, cache_batch_indices, cache_seq_indices, attention_mask):
+                del position_ids, cache_batch_indices, cache_seq_indices, attention_mask
+                self.forward_calls += 1
+                batch_size, token_count = input_ids.shape
+                logits = torch.full((batch_size, token_count, 64), -10.0, dtype=torch.float32)
+                for row_index in range(batch_size):
+                    for token_index in range(token_count):
+                        token_id = int(input_ids[row_index, token_index].item())
+                        logits[row_index, token_index, (token_id + 1) % 64] = 10.0
+                return logits
+
+            def forward_rows(self, *, input_ids, position_ids, row_indices, cache_seq_indices, attention_mask):
+                self.forward_rows_calls += 1
+                self.forward_row_indices.append([int(row) for row in row_indices.cpu().tolist()])
+                return self.forward(
+                    input_ids=input_ids,
+                    position_ids=position_ids,
+                    cache_batch_indices=None,
+                    cache_seq_indices=cache_seq_indices,
+                    attention_mask=attention_mask,
+                )
+
+        def run(
+            max_group_size: int,
+            *,
+            metadata_group_size: int | None = None,
+        ) -> tuple[list[list[tuple[list[int], int | None, bool, int, int, str]]], list[list[int]]]:
+            batch_engine = FakeBatchEngine()
+            runner = Qwen3GraphCausalLMRunner(
+                runner_id="graph",
+                tokenizer=SimpleNamespace(pad_token_id=0),
+                model=SimpleNamespace(dtype=torch.float32),
+                engine=ForbiddenSingleEngine(),
+                batch_engine=batch_engine,
+                max_len=32,
+                max_graph_tokens=4,
+                max_graph_batch_size=2,
+                device="cpu",
+            )
+            def metadata(request_id: str, proposal_id: str) -> dict[str, object]:
+                result: dict[str, object] = {"request_id": request_id, "proposal_id": proposal_id}
+                if metadata_group_size is not None:
+                    result["linear_batch_session_max_group_size"] = int(metadata_group_size)
+                return result
+
+            with patch.dict(
+                "os.environ",
+                {"SPECPLATFORM_QWEN3_GRAPH_LINEAR_BATCH_SESSION_MAX_GROUP_SIZE": str(max_group_size)},
+            ):
+                batches = [
+                    runner.linear_verify_batch(
+                        [
+                            LinearForwardInput(
+                                prefix_ids=[1, 2, 3],
+                                draft_tokens=[4],
+                                allow_bonus=True,
+                                metadata=metadata("req-a", "p0"),
+                            ),
+                            LinearForwardInput(
+                                prefix_ids=[7, 8, 9],
+                                draft_tokens=[10],
+                                allow_bonus=True,
+                                metadata=metadata("req-b", "p1"),
+                            ),
+                        ]
+                    ),
+                    runner.linear_verify_batch(
+                        [
+                            LinearForwardInput(
+                                prefix_ids=[1, 2, 3, 4, 5],
+                                draft_tokens=[6],
+                                allow_bonus=True,
+                                metadata=metadata("req-a", "p2"),
+                            ),
+                            LinearForwardInput(
+                                prefix_ids=[7, 8, 9, 10, 11],
+                                draft_tokens=[12],
+                                allow_bonus=True,
+                                metadata=metadata("req-b", "p3"),
+                            ),
+                        ]
+                    ),
+                ]
+            simplified = [
+                [
+                    (
+                        list(output.draft_target_tokens),
+                        output.bonus_token,
+                        bool(output.metadata["target_session_cache_reused"]),
+                        int(output.metadata["target_session_cache_token_count"]),
+                        int(output.metadata["linear_batch_session_max_group_size"]),
+                        str(output.metadata["linear_batch_session_max_group_size_source"]),
+                    )
+                    for output in batch
+                ]
+                for batch in batches
+            ]
+            return simplified, batch_engine.forward_row_indices
+
+        exact_outputs, exact_row_groups = run(1)
+        grouped_outputs, grouped_row_groups = run(2)
+        metadata_outputs, metadata_row_groups = run(1, metadata_group_size=2)
+
+        self.assertEqual(
+            [[item[:4] for item in batch] for batch in grouped_outputs],
+            [[item[:4] for item in batch] for batch in exact_outputs],
+        )
+        self.assertEqual(
+            [[item[:4] for item in batch] for batch in metadata_outputs],
+            [[item[:4] for item in batch] for batch in exact_outputs],
+        )
+        self.assertEqual({item[4:] for batch in exact_outputs for item in batch}, {(1, "env")})
+        self.assertEqual({item[4:] for batch in grouped_outputs for item in batch}, {(2, "env")})
+        self.assertEqual({item[4:] for batch in metadata_outputs for item in batch}, {(2, "metadata")})
+        self.assertTrue(all(len(rows) == 1 for rows in exact_row_groups))
+        self.assertIn([0, 1], grouped_row_groups)
+        self.assertIn([0, 1], metadata_row_groups)
 
     def test_qwen3_graph_linear_verify_fails_when_tail_exceeds_captured_shape(self) -> None:
         """strict graph verifier 不应静默退回到 HF cached 或 eager path。"""
@@ -324,7 +1537,29 @@ class CausalLMRunnerInterfaceTest(unittest.TestCase):
         """qwen3_graph tree verify 应走固定 shape BatchGraphEngine，而不是 sequential fallback。"""
         import torch
 
+        class RecordingLock:
+            def __init__(self) -> None:
+                self.depth = 0
+                self.entries = 0
+
+            def __enter__(self):
+                self.depth += 1
+                self.entries += 1
+                return self
+
+            def __exit__(self, exc_type, exc, tb) -> bool:
+                self.depth -= 1
+                return False
+
+            @property
+            def held(self) -> bool:
+                return self.depth > 0
+
+        lock = RecordingLock()
+
         class FakeLinearEngine:
+            _lock = lock
+
             def reset(self) -> None:
                 return None
 
@@ -335,9 +1570,11 @@ class CausalLMRunnerInterfaceTest(unittest.TestCase):
                 self.forward_calls: list[dict[str, object]] = []
 
             def reset(self) -> None:
+                assert lock.held
                 self.reset_calls += 1
 
             def prefill(self, *, input_ids, position_ids, batch_idx, cache_seq_indices, attention_mask):
+                assert lock.held
                 tokens = [int(value) for value in input_ids[0].tolist()]
                 self.prefill_calls.append(
                     {
@@ -353,6 +1590,7 @@ class CausalLMRunnerInterfaceTest(unittest.TestCase):
                 return logits
 
             def forward(self, *, input_ids, position_ids, cache_batch_indices, cache_seq_indices, attention_mask):
+                assert lock.held
                 self.forward_calls.append(
                     {
                         "input_ids": tuple(tuple(int(value) for value in row.tolist()) for row in input_ids),
@@ -383,28 +1621,32 @@ class CausalLMRunnerInterfaceTest(unittest.TestCase):
             device="cpu",
         )
 
-        outputs = runner.tree_forward_batch(
-            [
-                TreeForwardInput(
-                    prefix_ids=[1, 2],
-                    nodes=[
-                        TreeForwardNode(node_id=0, parent_id=None, token_id=7, depth=1),
-                        TreeForwardNode(node_id=1, parent_id=0, token_id=8, depth=2),
-                    ],
-                ),
-                TreeForwardInput(
-                    prefix_ids=[3, 4, 5],
-                    nodes=[TreeForwardNode(node_id=2, parent_id=None, token_id=9, depth=1)],
-                ),
-            ]
-        )
+        with patch.dict("os.environ", {"SPECPLATFORM_QWEN3_GRAPH_TREE_VERIFY_MODE": "session_single_pass"}):
+            outputs = runner.tree_forward_batch(
+                [
+                    TreeForwardInput(
+                        prefix_ids=[1, 2],
+                        nodes=[
+                            TreeForwardNode(node_id=0, parent_id=None, token_id=7, depth=1),
+                            TreeForwardNode(node_id=1, parent_id=0, token_id=8, depth=2),
+                        ],
+                        metadata={"tree_forward_verify_mode": "batch"},
+                    ),
+                    TreeForwardInput(
+                        prefix_ids=[3, 4, 5],
+                        nodes=[TreeForwardNode(node_id=2, parent_id=None, token_id=9, depth=1)],
+                        metadata={"tree_forward_verify_mode": "batch"},
+                    ),
+                ]
+            )
 
         self.assertEqual(batch_engine.reset_calls, 1)
         self.assertEqual(len(batch_engine.prefill_calls), 2)
         self.assertEqual(len(batch_engine.forward_calls), 1)
-        self.assertEqual(batch_engine.forward_calls[0]["input_ids"][0], (7, 8, 0, 0))
+        self.assertGreater(lock.entries, 0)
+        self.assertEqual(batch_engine.forward_calls[0]["input_ids"][0], (7, 8))
         self.assertEqual(batch_engine.forward_calls[0]["position_ids"][0][:2], (2, 3))
-        self.assertEqual(batch_engine.forward_calls[0]["cache_seq_indices"][:4], (2, 3, 7, 7))
+        self.assertEqual(batch_engine.forward_calls[0]["cache_seq_indices"][:4], (2, 3, 3, 4))
         self.assertEqual(batch_engine.forward_calls[0]["row0_node0_allowed"], (0, 1, 2))
         self.assertEqual(batch_engine.forward_calls[0]["row0_node1_allowed"], (0, 1, 2, 3))
         self.assertEqual([choice.target_token_id for choice in outputs[0].choices], [7, 8])
@@ -415,6 +1657,359 @@ class CausalLMRunnerInterfaceTest(unittest.TestCase):
         self.assertTrue(outputs[0].metadata["single_pass_tree_verify"])
         self.assertTrue(outputs[0].metadata["explicit_kv_cache"])
         self.assertTrue(outputs[0].metadata["cuda_graph"])
+
+    def test_qwen3_graph_tree_full_prefill_batches_requests(self) -> None:
+        """Full-prefill tree verify should batch rows instead of looping over prefill calls."""
+        import torch
+
+        class FakeLinearEngine:
+            def reset(self) -> None:
+                return None
+
+        class FakeBatchGraphEngine:
+            _use_cuda_graphs = False
+
+            def __init__(self) -> None:
+                self.prefill_calls = 0
+
+            def reset(self) -> None:
+                return None
+
+            def prefill(self, *, input_ids, position_ids, batch_idx, cache_seq_indices, attention_mask):
+                del input_ids, position_ids, batch_idx, cache_seq_indices, attention_mask
+                self.prefill_calls += 1
+                raise AssertionError("full-prefill batch path should not call per-request prefill")
+
+        class FakeModel:
+            dtype = torch.float32
+            config = SimpleNamespace(
+                num_hidden_layers=1,
+                num_key_value_heads=1,
+                hidden_size=4,
+                num_attention_heads=1,
+            )
+
+            def __init__(self) -> None:
+                self.forward_calls: list[dict[str, object]] = []
+
+            def forward(
+                self,
+                *,
+                input_ids,
+                position_ids,
+                cache_batch_indices,
+                cache_seq_indices,
+                attention_mask,
+                past_key_values,
+            ):
+                del past_key_values
+                self.forward_calls.append(
+                    {
+                        "input_ids": tuple(tuple(int(value) for value in row.tolist()) for row in input_ids),
+                        "position_ids": tuple(tuple(int(value) for value in row.tolist()) for row in position_ids),
+                        "cache_batch_indices": tuple(int(value) for value in cache_batch_indices.tolist()),
+                        "cache_seq_indices": tuple(int(value) for value in cache_seq_indices.tolist()),
+                        "row0_prefix1_allowed": tuple(
+                            int(index) for index in torch.where(torch.isfinite(attention_mask[0, 0, 1]))[0].tolist()
+                        ),
+                        "row0_node0_allowed": tuple(
+                            int(index) for index in torch.where(torch.isfinite(attention_mask[0, 0, 2]))[0].tolist()
+                        ),
+                        "row0_node1_allowed": tuple(
+                            int(index) for index in torch.where(torch.isfinite(attention_mask[0, 0, 3]))[0].tolist()
+                        ),
+                    }
+                )
+                logits = torch.full((*input_ids.shape, 32), -10.0, dtype=torch.float32)
+                logits[0, 1, 11] = 10.0
+                logits[0, 2, 12] = 10.0
+                logits[1, 2, 13] = 10.0
+                return logits, None
+
+        batch_engine = FakeBatchGraphEngine()
+        model = FakeModel()
+        runner = Qwen3GraphCausalLMRunner(
+            runner_id="graph",
+            tokenizer=SimpleNamespace(pad_token_id=0, eos_token_id=0),
+            model=model,
+            engine=FakeLinearEngine(),
+            batch_engine=batch_engine,
+            max_len=8,
+            max_graph_tokens=4,
+            max_graph_batch_size=2,
+            device="cpu",
+        )
+
+        with patch.dict(
+            "os.environ",
+            {
+                "SPECPLATFORM_QWEN3_GRAPH_TREE_VERIFY_MODE": "full_prefill",
+                "SPECPLATFORM_QWEN3_GRAPH_TREE_FULL_PREFILL_BATCH": "1",
+            },
+        ):
+            outputs = runner.tree_forward_batch(
+                [
+                    TreeForwardInput(
+                        prefix_ids=[1, 2],
+                        nodes=[
+                            TreeForwardNode(node_id=0, parent_id=None, token_id=7, depth=1),
+                            TreeForwardNode(node_id=1, parent_id=0, token_id=8, depth=2),
+                        ],
+                    ),
+                    TreeForwardInput(
+                        prefix_ids=[3, 4, 5],
+                        nodes=[TreeForwardNode(node_id=2, parent_id=None, token_id=9, depth=1)],
+                    ),
+                ]
+            )
+
+        self.assertEqual(batch_engine.prefill_calls, 0)
+        self.assertEqual(len(model.forward_calls), 1)
+        call = model.forward_calls[0]
+        self.assertEqual(call["input_ids"], ((1, 2, 7, 8), (3, 4, 5, 9)))
+        self.assertEqual(call["position_ids"], ((0, 1, 2, 3), (0, 1, 2, 3)))
+        self.assertEqual(call["cache_batch_indices"], (0, 0, 0, 0, 1, 1, 1, 1))
+        self.assertEqual(call["cache_seq_indices"], (0, 1, 2, 3, 0, 1, 2, 3))
+        self.assertEqual(call["row0_prefix1_allowed"], (0, 1))
+        self.assertEqual(call["row0_node0_allowed"], (0, 1, 2))
+        self.assertEqual(call["row0_node1_allowed"], (0, 1, 2, 3))
+        self.assertEqual([choice.target_token_id for choice in outputs[0].choices], [11, 12])
+        self.assertEqual([choice.parent_node_id for choice in outputs[0].choices], [None, 0])
+        self.assertEqual([choice.target_token_id for choice in outputs[1].choices], [13])
+        self.assertEqual(
+            {output.metadata["tree_forward_batch_kind"] for output in outputs},
+            {"tree_attention_full_prefill_batch_qwen3_graph"},
+        )
+        self.assertTrue(outputs[0].metadata["batched_full_prefill_tree_verify"])
+
+    def test_qwen3_graph_tree_forward_pads_to_fixed_graph_batch_size(self) -> None:
+        """Verifier graph should keep fixed batch shape while reporting the real request count."""
+        import torch
+
+        class FakeLinearEngine:
+            def reset(self) -> None:
+                return None
+
+        class FakeBatchGraphEngine:
+            def __init__(self) -> None:
+                self.forward_calls: list[dict[str, object]] = []
+
+            def reset(self) -> None:
+                return None
+
+            def prefill(self, *, input_ids, position_ids, batch_idx, cache_seq_indices, attention_mask):
+                del position_ids, cache_seq_indices, attention_mask
+                logits = torch.full((1, input_ids.shape[1], 32), -10.0, dtype=torch.float32)
+                logits[0, -1, 7 + int(batch_idx)] = 10.0
+                return logits
+
+            def forward(self, *, input_ids, position_ids, cache_batch_indices, cache_seq_indices, attention_mask):
+                del position_ids, attention_mask
+                self.forward_calls.append(
+                    {
+                        "input_shape": tuple(int(value) for value in input_ids.shape),
+                        "cache_batch_indices": tuple(int(value) for value in cache_batch_indices.tolist()),
+                        "cache_seq_indices": tuple(int(value) for value in cache_seq_indices.tolist()),
+                    }
+                )
+                logits = torch.full((*input_ids.shape, 32), -10.0, dtype=torch.float32)
+                logits[0, 0, 9] = 10.0
+                return logits
+
+        batch_engine = FakeBatchGraphEngine()
+        runner = Qwen3GraphCausalLMRunner(
+            runner_id="graph",
+            tokenizer=SimpleNamespace(pad_token_id=0, eos_token_id=0),
+            model=SimpleNamespace(dtype=torch.float32),
+            engine=FakeLinearEngine(),
+            batch_engine=batch_engine,
+            max_len=8,
+            max_graph_tokens=4,
+            max_graph_batch_size=2,
+            device="cpu",
+        )
+
+        outputs = runner.tree_forward_batch(
+            [
+                TreeForwardInput(
+                    prefix_ids=[1, 2],
+                    nodes=[TreeForwardNode(node_id=0, parent_id=None, token_id=7, depth=1)],
+                )
+            ]
+        )
+
+        self.assertEqual(batch_engine.forward_calls[0]["input_shape"], (2, 1))
+        self.assertEqual(batch_engine.forward_calls[0]["cache_batch_indices"], (0, 1))
+        self.assertEqual(batch_engine.forward_calls[0]["cache_seq_indices"], (2, 0))
+        self.assertEqual(outputs[0].metadata["batch_size"], 1)
+        self.assertEqual(outputs[0].metadata["active_batch_size"], 2)
+        self.assertEqual(outputs[0].metadata["graph_batch_size"], 2)
+
+    def test_qwen3_graph_tree_forward_uses_real_batch_size_without_cuda_graph(self) -> None:
+        """When batch CUDA graph is disabled, avoid doing padded fake-row work."""
+        import torch
+
+        class FakeLinearEngine:
+            def reset(self) -> None:
+                return None
+
+        class FakeBatchGraphEngine:
+            _use_cuda_graphs = False
+
+            def __init__(self) -> None:
+                self.forward_calls: list[dict[str, object]] = []
+
+            def reset(self) -> None:
+                return None
+
+            def prefill(self, *, input_ids, position_ids, batch_idx, cache_seq_indices, attention_mask):
+                del position_ids, cache_seq_indices, attention_mask
+                logits = torch.full((1, input_ids.shape[1], 32), -10.0, dtype=torch.float32)
+                logits[0, -1, 7 + int(batch_idx)] = 10.0
+                return logits
+
+            def forward(self, *, input_ids, position_ids, cache_batch_indices, cache_seq_indices, attention_mask):
+                del position_ids, attention_mask
+                self.forward_calls.append(
+                    {
+                        "input_shape": tuple(int(value) for value in input_ids.shape),
+                        "cache_batch_indices": tuple(int(value) for value in cache_batch_indices.tolist()),
+                        "cache_seq_indices": tuple(int(value) for value in cache_seq_indices.tolist()),
+                    }
+                )
+                logits = torch.full((*input_ids.shape, 32), -10.0, dtype=torch.float32)
+                logits[0, 0, 9] = 10.0
+                return logits
+
+        batch_engine = FakeBatchGraphEngine()
+        runner = Qwen3GraphCausalLMRunner(
+            runner_id="graph",
+            tokenizer=SimpleNamespace(pad_token_id=0, eos_token_id=0),
+            model=SimpleNamespace(dtype=torch.float32),
+            engine=FakeLinearEngine(),
+            batch_engine=batch_engine,
+            max_len=8,
+            max_graph_tokens=4,
+            max_graph_batch_size=2,
+            device="cpu",
+        )
+
+        outputs = runner.tree_forward_batch(
+            [
+                TreeForwardInput(
+                    prefix_ids=[1, 2],
+                    nodes=[TreeForwardNode(node_id=0, parent_id=None, token_id=7, depth=1)],
+                )
+            ]
+        )
+
+        self.assertEqual(batch_engine.forward_calls[0]["input_shape"], (1, 1))
+        self.assertEqual(batch_engine.forward_calls[0]["cache_batch_indices"], (0,))
+        self.assertEqual(batch_engine.forward_calls[0]["cache_seq_indices"], (2,))
+        self.assertEqual(outputs[0].metadata["batch_size"], 1)
+        self.assertEqual(outputs[0].metadata["active_batch_size"], 1)
+        self.assertEqual(outputs[0].metadata["graph_batch_size"], 1)
+        self.assertFalse(outputs[0].metadata["cuda_graph"])
+
+    def test_batch_graph_engine_serializes_kv_mutations(self) -> None:
+        """BatchGraphEngine methods should lock around KV cache mutations."""
+        import torch
+
+        from specplatform.model.qwen3_graph_backend.graph import BatchGraphEngine
+
+        class RecordingLock:
+            def __init__(self) -> None:
+                self.depth = 0
+                self.entries = 0
+
+            def __enter__(self):
+                self.depth += 1
+                self.entries += 1
+                return self
+
+            def __exit__(self, exc_type, exc, tb) -> bool:
+                self.depth -= 1
+                return False
+
+            @property
+            def held(self) -> bool:
+                return self.depth > 0
+
+        class FakePrefillContext:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb) -> bool:
+                return False
+
+        class FakeCache:
+            def __init__(self, lock: RecordingLock) -> None:
+                self.lock = lock
+                self.events: list[str] = []
+                self.seq_indices = torch.arange(6, dtype=torch.long)
+                self.active_batch_size = None
+
+            def prefill_context(self, n_beams: int, batch_idx: int):
+                self.events.append(f"prefill:{n_beams}:{batch_idx}:{self.lock.held}")
+                return FakePrefillContext()
+
+            def gather(self, batch_idx, src_indices, dest_indices) -> None:
+                self.events.append(f"gather:{int(batch_idx)}:{self.lock.held}")
+
+            def clear(self, batch_indices=None) -> None:
+                suffix = "all" if batch_indices is None else "some"
+                self.events.append(f"clear:{suffix}:{self.lock.held}")
+
+        class FakeModel:
+            def __init__(self, lock: RecordingLock) -> None:
+                self.lock = lock
+                self.forward_lock_states: list[bool] = []
+
+            def forward(self, **kwargs):
+                self.forward_lock_states.append(self.lock.held)
+                input_ids = kwargs["input_ids"]
+                return torch.zeros((*input_ids.shape, 8), dtype=torch.float32), None
+
+        lock = RecordingLock()
+        fake_model = FakeModel(lock)
+        fake_cache = FakeCache(lock)
+        engine = BatchGraphEngine.__new__(BatchGraphEngine)
+        engine._lock = lock
+        engine._use_cuda_graphs = False
+        engine._replays = {}
+        engine._logger = SimpleNamespace(debug=lambda *_args, **_kwargs: None)
+        engine._model = fake_model
+        engine._device = "cpu"
+        engine._dtype = torch.float32
+        engine._past_key_values = fake_cache
+
+        input_ids = torch.ones((2, 3), dtype=torch.long)
+        position_ids = torch.zeros((2, 3), dtype=torch.long)
+        cache_batch_indices = torch.tensor([0, 0, 0, 1, 1, 1], dtype=torch.long)
+        cache_seq_indices = torch.zeros((6,), dtype=torch.long)
+        attention_mask = torch.ones((2, 1, 3, 8), dtype=torch.float32)
+
+        engine.forward(
+            input_ids=input_ids,
+            position_ids=position_ids,
+            cache_batch_indices=cache_batch_indices,
+            cache_seq_indices=cache_seq_indices,
+            attention_mask=attention_mask,
+        )
+        engine.prefill(
+            input_ids=input_ids[:1],
+            position_ids=position_ids[:1],
+            batch_idx=1,
+            cache_seq_indices=cache_seq_indices[:3],
+            attention_mask=attention_mask[:1],
+        )
+        engine.gather(1, torch.tensor([0]), torch.tensor([1]))
+        engine.reset()
+        engine.remove_requests(torch.tensor([1]))
+
+        self.assertEqual(fake_model.forward_lock_states, [True, True])
+        self.assertEqual(fake_cache.events, ["prefill:3:1:True", "gather:1:True", "clear:all:True", "clear:some:True"])
+        self.assertGreaterEqual(lock.entries, 5)
 
     def test_qwen3_graph_generate_tree_topk_batch_graph_uses_batch_graph_engine(self) -> None:
         """draft-side official batch tree expansion should use one BatchGraphEngine forward step."""
@@ -644,6 +2239,67 @@ class CausalLMRunnerInterfaceTest(unittest.TestCase):
         self.assertTrue(metadata["official_draft_kv_gather"])
         self.assertEqual(metadata["retained_tree_node_count"], 1)
         self.assertTrue(metadata["reused_proactive_tree"])
+
+    def test_qwen3_graph_greedy_commit_retargets_after_proactive_overshoot(self) -> None:
+        """Linear acceptance commit should keep prefix KV and overwrite the target-confirmed tail."""
+        import torch
+
+        class FakeGraphEngine:
+            def __init__(self) -> None:
+                self.forward_calls: list[dict[str, object]] = []
+
+            def reset(self) -> None:
+                return None
+
+            def forward(self, *, input_ids, position_ids, cache_batch_indices, cache_seq_indices, attention_mask):
+                del cache_batch_indices
+                self.forward_calls.append(
+                    {
+                        "input_ids": tuple(int(value) for value in input_ids[0].tolist()),
+                        "position_ids": tuple(int(value) for value in position_ids[0].tolist()),
+                        "cache_seq_indices": tuple(int(value) for value in cache_seq_indices.tolist()),
+                        "allowed": tuple(int(index) for index in torch.where(attention_mask[0, 0, 0] > 0)[0].tolist()),
+                    }
+                )
+                logits = torch.full((1, input_ids.shape[1], 16), -10.0, dtype=torch.float32)
+                logits[0, -1, 10] = 10.0
+                return logits
+
+        engine = FakeGraphEngine()
+        runner = Qwen3GraphCausalLMRunner(
+            runner_id="graph",
+            tokenizer=SimpleNamespace(),
+            model=SimpleNamespace(dtype=torch.float32),
+            engine=engine,
+            max_len=8,
+            max_graph_tokens=4,
+            device="cpu",
+        )
+        runner._greedy_draft_cache = {
+            "cache_key": "edge-0:req-1",
+            "tokens": (1, 2, 3, 4, 5, 6),
+            "next_logits": torch.zeros(16),
+            "request_id": "req-1",
+            "runner_id": "edge-0",
+        }
+
+        metadata = runner.commit_greedy_draft_acceptance(
+            request_id="req-1",
+            runner_id="edge-0",
+            prefix_ids=[1, 2],
+            draft_tokens=[3, 4],
+            accepted_tokens=[3],
+            bonus_token=9,
+        )
+
+        self.assertTrue(metadata["greedy_draft_accept_cache_commit"])
+        self.assertTrue(metadata["retargeted_greedy_cache"])
+        self.assertEqual(metadata["cached_token_count_before"], 6)
+        self.assertEqual(metadata["common_prefix_len"], 3)
+        self.assertEqual(engine.forward_calls, [{"input_ids": (9,), "position_ids": (3,), "cache_seq_indices": (3,), "allowed": (0, 1, 2, 3)}])
+        assert runner._greedy_draft_cache is not None
+        self.assertEqual(runner._greedy_draft_cache["tokens"], (1, 2, 3, 9))
+        self.assertEqual(int(torch.argmax(runner._greedy_draft_cache["next_logits"]).item()), 10)
 
     def test_qwen3_graph_grows_official_state_without_reset_or_prefill(self) -> None:
         """persistent official grow should consume gathered KV instead of full-prefix prefill."""
@@ -919,6 +2575,115 @@ class CausalLMRunnerInterfaceTest(unittest.TestCase):
         self.assertTrue(result["metadata"]["official_persistent_kv_reused"])
         self.assertTrue(result["metadata"]["official_proactive_budget_pruning"])
         self.assertEqual(result["metadata"]["tree_draft_backend"], "qwen3_batch_graph_official_proactive")
+
+    def test_qwen3_graph_greedy_generation_prefills_once_then_decodes_with_kv(self) -> None:
+        """Linear graph greedy drafting should reuse prefix KV instead of re-prefilling per token."""
+        import torch
+
+        class FakeGraphEngine:
+            def __init__(self) -> None:
+                self.reset_calls = 0
+                self.prefill_calls: list[dict[str, object]] = []
+                self.forward_calls: list[dict[str, object]] = []
+
+            def reset(self) -> None:
+                self.reset_calls += 1
+
+            def prefill(self, *, input_ids, position_ids, batch_idx, cache_seq_indices, attention_mask):
+                self.prefill_calls.append(
+                    {
+                        "input_ids": tuple(int(value) for value in input_ids[0].tolist()),
+                        "position_ids": tuple(int(value) for value in position_ids[0].tolist()),
+                        "batch_idx": int(batch_idx),
+                        "cache_seq_indices": tuple(int(value) for value in cache_seq_indices.tolist()),
+                        "last_row_allowed": tuple(
+                            int(index) for index in torch.where(attention_mask[0, 0, -1] > 0)[0].tolist()
+                        ),
+                    }
+                )
+                logits = torch.full((1, input_ids.shape[1], 16), -10.0, dtype=torch.float32)
+                logits[0, -1, 3] = 10.0
+                return logits
+
+            def forward(self, *, input_ids, position_ids, cache_batch_indices, cache_seq_indices, attention_mask):
+                self.forward_calls.append(
+                    {
+                        "input_ids": tuple(int(value) for value in input_ids[0].tolist()),
+                        "position_ids": tuple(int(value) for value in position_ids[0].tolist()),
+                        "cache_batch_indices": tuple(int(value) for value in cache_batch_indices.tolist()),
+                        "cache_seq_indices": tuple(int(value) for value in cache_seq_indices.tolist()),
+                        "row0_allowed": tuple(int(index) for index in torch.where(attention_mask[0, 0, 0] > 0)[0].tolist()),
+                    }
+                )
+                next_token = 3 + len(self.forward_calls)
+                logits = torch.full((1, input_ids.shape[1], 16), -10.0, dtype=torch.float32)
+                logits[0, -1, next_token] = 10.0
+                return logits
+
+        engine = FakeGraphEngine()
+        runner = Qwen3GraphCausalLMRunner(
+            runner_id="graph",
+            tokenizer=SimpleNamespace(),
+            model=SimpleNamespace(dtype=torch.float32),
+            engine=engine,
+            max_len=8,
+            max_graph_tokens=4,
+            device="cpu",
+        )
+
+        result = runner.generate_greedy_tokens_graph(
+            prefix_ids=[1, 2],
+            max_tokens=3,
+            request_id="req",
+            runner_id="draft-graph",
+        )
+
+        self.assertEqual(result["tokens"], [3, 4, 5])
+        self.assertEqual(engine.reset_calls, 1)
+        self.assertEqual(len(engine.prefill_calls), 1)
+        self.assertEqual(engine.prefill_calls[0]["input_ids"], (1, 2))
+        self.assertEqual(engine.prefill_calls[0]["position_ids"], (0, 1))
+        self.assertEqual(engine.prefill_calls[0]["cache_seq_indices"], (0, 1))
+        self.assertEqual(engine.prefill_calls[0]["last_row_allowed"], (0, 1))
+        self.assertEqual(len(engine.forward_calls), 3)
+        self.assertEqual(engine.forward_calls[0]["input_ids"], (3,))
+        self.assertEqual(engine.forward_calls[0]["position_ids"], (2,))
+        self.assertEqual(engine.forward_calls[0]["cache_seq_indices"], (2,))
+        self.assertEqual(engine.forward_calls[0]["row0_allowed"], (0, 1, 2))
+        self.assertEqual(engine.forward_calls[1]["input_ids"], (4,))
+        self.assertEqual(engine.forward_calls[1]["position_ids"], (3,))
+        self.assertEqual(engine.forward_calls[1]["cache_seq_indices"], (3,))
+        self.assertEqual(engine.forward_calls[1]["row0_allowed"], (0, 1, 2, 3))
+        self.assertEqual(engine.forward_calls[2]["input_ids"], (5,))
+        self.assertEqual(engine.forward_calls[2]["position_ids"], (4,))
+        self.assertEqual(engine.forward_calls[2]["cache_seq_indices"], (4,))
+        self.assertEqual(engine.forward_calls[2]["row0_allowed"], (0, 1, 2, 3, 4))
+        self.assertTrue(result["metadata"]["graph_greedy_draft"])
+        self.assertTrue(result["metadata"]["prefill_once"])
+        self.assertFalse(result["metadata"]["greedy_kv_cache_reused"])
+        self.assertTrue(result["metadata"]["greedy_kv_cache_seeded"])
+        self.assertEqual(result["metadata"]["greedy_forward_kind"], "qwen3_graph_persistent_greedy")
+        self.assertEqual(len(result["metadata"]["draft_token_forward_events"]), 3)
+        self.assertEqual(len(result["metadata"]["draft_cache_forward_events"]), 1)
+        self.assertTrue(result["metadata"]["draft_token_forward_events"][0]["prefill_once"])
+        self.assertFalse(result["metadata"]["draft_token_forward_events"][1]["prefill_once"])
+
+        cached_result = runner.generate_greedy_tokens_graph(
+            prefix_ids=[1, 2, 3, 4, 5],
+            max_tokens=1,
+            request_id="req",
+            runner_id="draft-graph",
+        )
+
+        self.assertEqual(cached_result["tokens"], [6])
+        self.assertEqual(engine.reset_calls, 1)
+        self.assertEqual(len(engine.prefill_calls), 1)
+        self.assertEqual(len(engine.forward_calls), 4)
+        self.assertEqual(engine.forward_calls[3]["input_ids"], (6,))
+        self.assertEqual(engine.forward_calls[3]["position_ids"], (5,))
+        self.assertTrue(cached_result["metadata"]["greedy_kv_cache_reused"])
+        self.assertFalse(cached_result["metadata"]["prefill_once"])
+        self.assertTrue(cached_result["metadata"]["greedy_kv_cache_seeded"])
 
     def test_qwen3_graph_generate_tree_topk_graph_expands_frontier_with_kv_masks(self) -> None:
         """draft-side graph tree expansion should keep frontier KV positions and tree masks explicit."""
@@ -1428,6 +3193,40 @@ class CausalLMRunnerInterfaceTest(unittest.TestCase):
         self.assertEqual(model.calls[1], ((4, 5), (1, 2, 3)))
         self.assertEqual(model.calls[2], ((4, 5), (1, 2, 3)))
         self.assertEqual(runner._prefix_cache[(1, 2, 3)][0].tokens, [1, 2, 3])
+
+    def test_qwen3_graph_attention_trims_fully_masked_kv_tail_when_enabled(self) -> None:
+        """Target graph attention can drop invisible KV tail columns before SDPA."""
+        import torch
+
+        from specplatform.model.qwen3_graph_backend.qwen3 import _maybe_trim_masked_kv
+
+        key_states = torch.arange(12, dtype=torch.float32).reshape(1, 2, 6, 1)
+        value_states = key_states + 100
+        attention_mask = torch.full((1, 1, 2, 6), float("-inf"), dtype=torch.float32)
+        attention_mask[..., :4] = 0.0
+
+        with patch.dict("os.environ", {"SPECPLATFORM_QWEN3_GRAPH_TRIM_MASKED_KV": "1"}):
+            trimmed_key, trimmed_value, trimmed_mask = _maybe_trim_masked_kv(
+                key_states,
+                value_states,
+                attention_mask,
+            )
+
+        self.assertEqual(tuple(trimmed_key.shape), (1, 2, 4, 1))
+        self.assertEqual(tuple(trimmed_value.shape), (1, 2, 4, 1))
+        self.assertEqual(tuple(trimmed_mask.shape), (1, 1, 2, 4))
+        self.assertTrue(torch.equal(trimmed_key, key_states[..., :4, :]))
+
+        with patch.dict("os.environ", {"SPECPLATFORM_QWEN3_GRAPH_TRIM_MASKED_KV": "0"}):
+            untrimmed_key, untrimmed_value, untrimmed_mask = _maybe_trim_masked_kv(
+                key_states,
+                value_states,
+                attention_mask,
+            )
+
+        self.assertEqual(tuple(untrimmed_key.shape), tuple(key_states.shape))
+        self.assertEqual(tuple(untrimmed_value.shape), tuple(value_states.shape))
+        self.assertEqual(tuple(untrimmed_mask.shape), tuple(attention_mask.shape))
 
 
 if __name__ == "__main__":

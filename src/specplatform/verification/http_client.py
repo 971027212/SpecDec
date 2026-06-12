@@ -76,6 +76,7 @@ class HttpLinearVerifierClient(VerifierBackend):
             draft_tokens=list(proposal.tokens),
             eos_token_ids=_eos_token_ids(proposal, context),
             allow_bonus=bool(proposal.metadata.get("allow_bonus", True)),
+            decoding=_decoding_for_proposal(proposal, context),
             metadata=dict(proposal.metadata),
         )
         response, timing = self._post_json(verify_request)
@@ -113,8 +114,8 @@ class HttpLinearVerifierClient(VerifierBackend):
         context: RuntimeContext | None = None,
     ) -> list[VerificationResult]:
         """用 batch endpoint 验证一组 linear proposals。"""
-        if len(proposals) <= 1:
-            return [self.verify_proposal(proposal, context) for proposal in proposals]
+        if not proposals:
+            return []
         requests = [
             LinearVerifyRequest(
                 request_id=proposal.request_id,
@@ -123,6 +124,7 @@ class HttpLinearVerifierClient(VerifierBackend):
                 draft_tokens=list(proposal.tokens),
                 eos_token_ids=_eos_token_ids(proposal, context),
                 allow_bonus=bool(proposal.metadata.get("allow_bonus", True)),
+                decoding=_decoding_for_proposal(proposal, context),
                 metadata=dict(proposal.metadata),
             )
             for proposal in proposals
@@ -333,6 +335,7 @@ class HttpTreeVerifierClient(VerifierBackend):
             tree=proposal.tree,
             eos_token_ids=_tree_eos_token_ids(proposal, context),
             allow_bonus=bool(proposal.metadata.get("allow_bonus", True)),
+            decoding=_decoding_for_proposal(proposal, context),
             metadata=dict(proposal.metadata),
         )
         response, timing = self._post_json(verify_request)
@@ -396,6 +399,7 @@ class HttpTreeVerifierClient(VerifierBackend):
                 prefix_ids=_tree_proposal_prefix_ids(proposal),
                 tree=proposal.tree,
                 eos_token_ids=_tree_eos_token_ids(proposal, context),
+                decoding=_decoding_for_proposal(proposal, context),
                 allow_bonus=bool(proposal.metadata.get("allow_bonus", True)),
                 metadata=dict(proposal.metadata),
             )
@@ -534,6 +538,25 @@ def _network_or_queue_residual_ms(timing: dict[str, Any]) -> float | None:
 
 def _batch_id_for_proposals(proposals: list[CandidateProposal]) -> str:
     return "batch:" + ",".join(proposal.proposal_id for proposal in proposals)
+
+
+def _decoding_for_proposal(proposal: CandidateProposal, context: RuntimeContext | None) -> dict[str, Any]:
+    decoding = dict(proposal.metadata.get("decoding") or {})
+    if context is not None:
+        decoding = {
+            **dict(context.run_config.get("decoding") or {}),
+            **dict(context.method_config.get("decoding") or {}),
+            **decoding,
+        }
+        for key in ("decoding_mode", "temperature", "top_p", "top_k", "seed"):
+            target_key = "mode" if key == "decoding_mode" else key
+            if target_key in decoding:
+                continue
+            if key in context.run_config:
+                decoding[target_key] = context.run_config[key]
+            if key in context.method_config:
+                decoding[target_key] = context.method_config[key]
+    return {key: value for key, value in decoding.items() if value is not None}
 
 
 def _modeled_transfer_ms(byte_count: int, mbps: float | None) -> float | None:

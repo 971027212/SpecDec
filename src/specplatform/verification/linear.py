@@ -39,6 +39,7 @@ class LinearVerifier(VerifierBackend):
             draft_tokens=list(proposal.tokens),
             eos_token_ids=_eos_token_ids(proposal, context),
             allow_bonus=bool(proposal.metadata.get("allow_bonus", True)),
+            decoding=dict(proposal.metadata.get("decoding") or {}),
             metadata=dict(proposal.metadata),
         )
         response = self.verify_request(request, context)
@@ -242,6 +243,27 @@ def _linear_response_metadata(
         "graph_output_token_count",
         "graph_prefill_token_count",
         "target_forward_call_count",
+        "target_fallback_finish",
+        "target_fallback_finish_requested",
+        "target_fallback_generated_tokens",
+        "target_fallback_generated_token_count",
+        "target_fallback_extra_forward_call_count",
+        "target_fallback_max_tokens",
+        "target_session_cache_key",
+        "target_session_cache_reused",
+        "target_session_cache_row_index",
+        "target_session_cache_token_count",
+        "target_session_cache_reset_reason",
+        "linear_session_verify",
+        "linear_batch_session_verify",
+        "linear_batch_session_decode_group_count",
+        "linear_batch_session_decode_group_sizes",
+        "linear_batch_session_decode_group_seq_indices",
+        "linear_batch_session_decode_group_durations_ms",
+        "linear_batch_session_effective_decode_group_max_size",
+        "linear_batch_session_decode_group_split_count",
+        "linear_early_mismatch_return",
+        "linear_early_mismatch_at",
     ):
         if key in output_metadata:
             metadata[key] = output_metadata[key]
@@ -260,7 +282,13 @@ def _timed_linear_verify_batch(
             prefix_ids=list(request.prefix_ids),
             draft_tokens=list(request.draft_tokens),
             allow_bonus=bool(request.allow_bonus),
-            metadata=dict(request.metadata),
+            metadata={
+                **dict(request.metadata),
+                "decoding": dict(request.decoding),
+                "request_id": request.request_id,
+                "proposal_id": request.proposal_id,
+                "eos_token_ids": [int(token_id) for token_id in request.eos_token_ids],
+            },
         )
         for request in requests
     ]

@@ -57,7 +57,7 @@ class MethodTuningRunnerTest(unittest.TestCase):
         self.assertEqual(specedge["generation"]["max_new_tokens"], 16)
         self.assertEqual(specedge["tree"]["max_depth"], 4)
         self.assertEqual(specedge["tree"]["branch_width"], 4)
-        self.assertEqual(specedge["pipeline"]["proactive_depth"], 4)
+        self.assertEqual(specedge["pipeline"]["proactive_depth"], 3)
 
         sled = candidates[1]["config"]
         self.assertEqual(sled["run"]["methods"], ["target_only", "sled_async"])

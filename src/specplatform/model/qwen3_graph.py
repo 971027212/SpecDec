@@ -29,6 +29,7 @@ from specplatform.model.base import (
     TreeForwardNode,
     TreeForwardOutput,
 )
+from specplatform.model.qwen3_graph_backend.cache import KVCache
 from specplatform.model.qwen3_graph_backend.graph import BatchGraphEngine, GraphEngine
 from specplatform.model.qwen3_graph_backend.qwen3 import Qwen3ForCausalLM
 from specplatform.model.transformers import CachedTransformersCausalLMRunner, TransformersCausalLMRunner
@@ -60,6 +61,12 @@ class Qwen3GraphCausalLMRunner(CausalLMRunner):
     backend_fallback: bool = False
     fallback_reason: str | None = None
     _official_draft_batch_indices: dict[str, int] = None  # type: ignore[assignment]
+    _greedy_draft_cache: dict[str, Any] | None = field(default=None, init=False, repr=False)
+    _target_linear_session_cache: dict[str, Any] | None = field(default=None, init=False, repr=False)
+    _target_linear_batch_session_cache: dict[str, Any] | None = field(default=None, init=False, repr=False)
+    _target_session_cache: dict[str, Any] | None = field(default=None, init=False, repr=False)
+    _target_tree_forward_cache: dict[str, Any] | None = field(default=None, init=False, repr=False)
+    _single_decode_scratch: dict[str, Any] | None = field(default=None, init=False, repr=False)
     _graph_lock: Any = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -129,6 +136,7 @@ class Qwen3GraphCausalLMRunner(CausalLMRunner):
             max_len=max_len,
             max_batch_size=graph_batch_size,
             max_n_beams=graph_tokens,
+            use_cuda_graph=_env_flag("SPECPLATFORM_QWEN3_GRAPH_BATCH_CUDA_GRAPH", True),
         )
         return cls(
             runner_id=runner_id,
@@ -174,6 +182,223 @@ class Qwen3GraphCausalLMRunner(CausalLMRunner):
             for rank, (token_id, logprob) in enumerate(zip(indices.cpu().tolist(), values.cpu().tolist()))
         ]
 
+    def generate_greedy_tokens_graph(
+        self,
+        *,
+        prefix_ids: list[int],
+        max_tokens: int,
+        request_id: str | None = None,
+        runner_id: str | None = None,
+        confidence_threshold: float | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Generate greedy draft tokens with one prefix prefill and KV decode steps.
+
+        This is the linear-draft counterpart of the official tree draft path:
+        the prefix is prefetched once into the explicit KV cache, then each
+        accepted local draft token is forwarded as a single decode step.
+        """
+        import torch
+
+        with self._graph_lock:
+            if not prefix_ids:
+                raise ValueError("qwen3_graph greedy drafting requires a non-empty prefix.")
+            max_tokens = int(max_tokens)
+            if max_tokens <= 0:
+                result_metadata = {
+                    **dict(metadata or {}),
+                    "request_id": request_id,
+                    "runner_id": str(runner_id or self.runner_id),
+                    "graph_greedy_draft": True,
+                    "greedy_forward_kind": "qwen3_graph_persistent_greedy",
+                    "draft_token_forward_events": [],
+                }
+                if confidence_threshold is not None:
+                    result_metadata["dynamic_drafting"] = True
+                    result_metadata["confidence_threshold"] = float(confidence_threshold)
+                    result_metadata["draft_confidences"] = []
+                    result_metadata["dynamic_stop_reason"] = "zero_budget"
+                return {"tokens": [], "metadata": result_metadata}
+            if len(prefix_ids) + max_tokens > int(self.max_len):
+                raise Qwen3GraphBackendUnavailable(
+                    f"qwen3_graph greedy draft length {len(prefix_ids) + max_tokens} exceeds cache max {self.max_len}"
+                )
+
+            runner_id = str(runner_id or self.runner_id)
+            base_metadata = dict(metadata or {})
+            cache_key = _greedy_draft_cache_key(request_id=request_id, runner_id=runner_id)
+            cache_reuse_enabled = not bool(base_metadata.get("disable_graph_greedy_kv_reuse", False))
+            cached = self._greedy_draft_cache if cache_reuse_enabled else None
+            cache_reused = (
+                cached is not None
+                and str(cached.get("cache_key")) == cache_key
+                and tuple(int(token_id) for token_id in prefix_ids) == tuple(cached.get("tokens") or ())
+                and cached.get("next_logits") is not None
+            )
+            prefill_tokens = [int(token_id) for token_id in prefix_ids]
+            prefill_len = len(prefill_tokens)
+            if cache_reused:
+                forward_start_ns = perf_counter_ns()
+                forward_end_ns = forward_start_ns
+                next_logits = cached["next_logits"]
+            else:
+                self._clear_greedy_draft_cache()
+                self.engine.reset()
+                input_ids = torch.tensor([prefill_tokens], dtype=torch.long, device=self.device)
+                position_ids = torch.arange(prefill_len, dtype=torch.long, device=self.device).unsqueeze(0)
+                cache_seq_indices = torch.arange(prefill_len, dtype=torch.long, device=self.device)
+                attention_mask = _causal_allow_mask(
+                    torch,
+                    query_seq_indices=cache_seq_indices,
+                    max_len=self.max_len,
+                    dtype=self.model.dtype,
+                    device=self.device,
+                )
+                forward_start_ns = perf_counter_ns()
+                prefix_logits = self.engine.prefill(
+                    input_ids=input_ids,
+                    position_ids=position_ids,
+                    batch_idx=0,
+                    cache_seq_indices=cache_seq_indices,
+                    attention_mask=attention_mask,
+                )
+                forward_end_ns = perf_counter_ns()
+                next_logits = prefix_logits[0, -1]
+
+            tokens: list[int] = []
+            token_tensors: list[Any] = []
+            confidences: list[float] = []
+            token_forward_events: list[dict[str, Any]] = []
+            cache_forward_events: list[dict[str, Any]] = []
+            stop_reason = "max_tokens"
+            need_confidence = confidence_threshold is not None
+            threshold = None if confidence_threshold is None else float(confidence_threshold)
+            cache_seeded = False
+
+            for index in range(max_tokens):
+                if need_confidence:
+                    token_id, logprob, confidence = _greedy_token_from_logits(
+                        torch,
+                        next_logits,
+                        include_confidence=True,
+                    )
+                    decode_token: Any = int(token_id)
+                    tokens.append(int(token_id))
+                else:
+                    token_tensor = _greedy_token_tensor_from_logits(torch, next_logits)
+                    token_tensors.append(token_tensor.detach())
+                    token_id = None
+                    logprob = None
+                    confidence = None
+                    decode_token = token_tensor
+                event = {
+                    "index": index,
+                    "prefix_len": prefill_len + index,
+                    "start_ns": forward_start_ns,
+                    "end_ns": forward_end_ns,
+                    "duration_ms": _duration_ms(forward_start_ns, forward_end_ns),
+                    "greedy_forward_kind": "qwen3_graph_persistent_greedy",
+                    "graph_greedy_draft": True,
+                    "prefill_once": index == 0 and not cache_reused,
+                    "greedy_kv_cache_reused": bool(cache_reused and index == 0),
+                    "explicit_kv_cache": True,
+                    "cuda_graph": True,
+                }
+                if need_confidence:
+                    event["token_id"] = int(token_id)
+                if need_confidence:
+                    event.update(
+                        {
+                            "draft_logprob": float(logprob),
+                            "draft_confidence": float(confidence),
+                            "confidence_threshold": threshold,
+                            "dynamic_stop_triggered": float(confidence) < float(threshold),
+                        }
+                    )
+                    confidences.append(float(confidence))
+                token_forward_events.append(event)
+                should_stop = bool(need_confidence and float(confidence) < float(threshold))
+                if should_stop:
+                    stop_reason = "confidence_below_threshold"
+                if should_stop or index + 1 >= max_tokens:
+                    if cache_reuse_enabled:
+                        next_logits, cache_event = self._forward_greedy_cache_token(
+                            torch,
+                            token_id=decode_token,
+                            seq_index=prefill_len + index,
+                            event_index=index,
+                            prefix_len=prefill_len + index,
+                        )
+                        cache_forward_events.append(cache_event)
+                        cache_seeded = True
+                    break
+
+                decode_seq_index = prefill_len + index
+                (
+                    input_ids,
+                    position_ids,
+                    cache_batch_indices,
+                    cache_seq_indices,
+                    attention_mask,
+                ) = self._single_decode_tensors(
+                    torch,
+                    token_id=decode_token,
+                    seq_index=decode_seq_index,
+                )
+                forward_start_ns = perf_counter_ns()
+                decode_logits = self.engine.forward(
+                    input_ids=input_ids,
+                    position_ids=position_ids,
+                    cache_batch_indices=cache_batch_indices,
+                    cache_seq_indices=cache_seq_indices,
+                    attention_mask=attention_mask,
+                )
+                forward_end_ns = perf_counter_ns()
+                next_logits = decode_logits[0, -1]
+
+            if not need_confidence:
+                tokens = _token_tensors_to_ints(torch, token_tensors)
+                for event, token_id in zip(token_forward_events, tokens):
+                    event["token_id"] = int(token_id)
+                for cache_event in cache_forward_events:
+                    index = int(cache_event.get("index") or 0)
+                    if 0 <= index < len(tokens):
+                        cache_event["token_id"] = int(tokens[index])
+
+            result_metadata = {
+                **base_metadata,
+                "request_id": request_id,
+                "runner_id": runner_id,
+                "graph_greedy_draft": True,
+                "greedy_forward_kind": "qwen3_graph_persistent_greedy",
+                "draft_token_forward_events": token_forward_events,
+                "draft_cache_forward_events": cache_forward_events,
+                "prefix_ids": list(prefix_ids),
+                "max_tokens": max_tokens,
+                "prefill_once": not cache_reused,
+                "greedy_kv_cache_reused": bool(cache_reused),
+                "greedy_kv_cache_seeded": bool(cache_seeded),
+                "greedy_kv_cache_key": cache_key,
+                "explicit_kv_cache": True,
+                "cuda_graph": True,
+            }
+            if confidence_threshold is not None:
+                result_metadata["dynamic_drafting"] = True
+                result_metadata["confidence_threshold"] = float(confidence_threshold)
+                result_metadata["draft_confidences"] = confidences
+                result_metadata["dynamic_stop_reason"] = stop_reason
+            if cache_reuse_enabled and cache_seeded:
+                self._greedy_draft_cache = {
+                    "cache_key": cache_key,
+                    "tokens": tuple([*prefill_tokens, *tokens]),
+                    "next_logits": next_logits.detach(),
+                    "request_id": request_id,
+                    "runner_id": runner_id,
+                }
+            else:
+                self._clear_greedy_draft_cache()
+            return {"tokens": tokens, "metadata": result_metadata}
+
     def generate_tree_topk_graph(
         self,
         *,
@@ -215,6 +440,7 @@ class Qwen3GraphCausalLMRunner(CausalLMRunner):
 
         runner_id = str(runner_id or self.runner_id)
         base_metadata = dict(metadata or {})
+        self._clear_greedy_draft_cache()
         self.engine.reset()
         prefill_tokens = [int(token_id) for token_id in prefix_ids]
         prefill_len = len(prefill_tokens)
@@ -1276,6 +1502,7 @@ class Qwen3GraphCausalLMRunner(CausalLMRunner):
         input_ids = torch.full((max_batch, max_beams), pad_token_id, dtype=torch.long, device=device)
         position_ids = torch.full((max_batch, max_beams), self.max_len - 1, dtype=torch.long, device=device)
         cache_seq_indices = torch.full((max_batch, max_beams), self.max_len - 1, dtype=torch.long, device=device)
+        prefix_len = len(prefix_ids)
         attention_mask = torch.zeros((max_batch, 1, max_beams, self.max_len), dtype=dtype, device=device)
         tree_forward_nodes = [
             TreeForwardNode(
@@ -1286,7 +1513,6 @@ class Qwen3GraphCausalLMRunner(CausalLMRunner):
             )
             for node in nodes
         ]
-        prefix_len = len(prefix_ids)
         for beam_index, node in enumerate(selected_leaves):
             node_index = _node_index(nodes, int(node.node_id))
             input_ids[batch_idx, beam_index] = int(node.token_id)
@@ -1570,6 +1796,338 @@ class Qwen3GraphCausalLMRunner(CausalLMRunner):
             "reused_proactive_tree": bool(reused_proactive_tree),
         }
 
+    def commit_greedy_draft_acceptance(
+        self,
+        *,
+        request_id: str,
+        runner_id: str | None,
+        prefix_ids: list[int],
+        draft_tokens: list[int],
+        accepted_tokens: list[int],
+        bonus_token: int | None,
+    ) -> dict[str, Any]:
+        """Retarget the linear greedy draft KV cache to the accepted prefix."""
+        import torch
+
+        with self._graph_lock:
+            runner_id = str(runner_id or self.runner_id)
+            cache_key = _greedy_draft_cache_key(request_id=request_id, runner_id=runner_id)
+            cached = self._greedy_draft_cache
+            if cached is None:
+                return {"greedy_draft_accept_cache_commit": False, "reason": "no_greedy_cache"}
+            cached_tokens = tuple(int(token_id) for token_id in cached.get("tokens") or ())
+            proposal_tokens = tuple(
+                [*[int(token_id) for token_id in prefix_ids], *[int(token_id) for token_id in draft_tokens]]
+            )
+            if str(cached.get("cache_key")) != cache_key:
+                return {"greedy_draft_accept_cache_commit": False, "reason": "cache_key_mismatch"}
+            if tuple(cached_tokens[: len(prefix_ids)]) != tuple(int(token_id) for token_id in prefix_ids):
+                self._clear_greedy_draft_cache()
+                return {"greedy_draft_accept_cache_commit": False, "reason": "prefix_tokens_mismatch"}
+            if len(cached_tokens) < len(proposal_tokens) or tuple(cached_tokens[: len(proposal_tokens)]) != proposal_tokens:
+                return {
+                    "greedy_draft_accept_cache_commit": False,
+                    "reason": "proposal_tokens_mismatch",
+                    "cached_token_count": len(cached_tokens),
+                    "proposal_token_count": len(proposal_tokens),
+                }
+
+            accepted = [int(token_id) for token_id in accepted_tokens]
+            draft_prefix = [int(token_id) for token_id in draft_tokens[: len(accepted)]]
+            if accepted != draft_prefix:
+                self._clear_greedy_draft_cache()
+                return {"greedy_draft_accept_cache_commit": False, "reason": "accepted_tokens_mismatch"}
+
+            committed_tokens = [*[int(token_id) for token_id in prefix_ids], *accepted]
+            if bonus_token is not None:
+                committed_tokens.append(int(bonus_token))
+            elif len(accepted) != len(draft_tokens):
+                self._clear_greedy_draft_cache()
+                return {"greedy_draft_accept_cache_commit": False, "reason": "partial_accept_without_bonus"}
+            if len(committed_tokens) >= int(self.max_len):
+                self._clear_greedy_draft_cache()
+                return {"greedy_draft_accept_cache_commit": False, "reason": "max_len_exceeded"}
+
+            common_prefix_len = _common_prefix_len(cached_tokens, committed_tokens)
+            if common_prefix_len < len(prefix_ids):
+                self._clear_greedy_draft_cache()
+                return {
+                    "greedy_draft_accept_cache_commit": False,
+                    "reason": "committed_prefix_mismatch",
+                    "common_prefix_len": common_prefix_len,
+                }
+            cache_events: list[dict[str, Any]] = []
+            if tuple(committed_tokens) == cached_tokens:
+                next_logits = cached.get("next_logits")
+                if next_logits is None:
+                    self._clear_greedy_draft_cache()
+                    return {"greedy_draft_accept_cache_commit": False, "reason": "missing_next_logits"}
+            else:
+                replay_start = common_prefix_len
+                replay_tokens = committed_tokens[replay_start:]
+                if replay_tokens:
+                    next_logits = None
+                    for offset, token_id in enumerate(replay_tokens):
+                        seq_index = replay_start + offset
+                        next_logits, cache_event = self._forward_greedy_cache_token(
+                            torch,
+                            token_id=int(token_id),
+                            seq_index=seq_index,
+                            event_index=max(0, seq_index - len(prefix_ids)),
+                            prefix_len=seq_index,
+                        )
+                        cache_events.append(cache_event)
+                elif committed_tokens:
+                    seq_index = len(committed_tokens) - 1
+                    next_logits, cache_event = self._forward_greedy_cache_token(
+                        torch,
+                        token_id=int(committed_tokens[-1]),
+                        seq_index=seq_index,
+                        event_index=max(0, seq_index - len(prefix_ids)),
+                        prefix_len=seq_index,
+                    )
+                    cache_events.append(cache_event)
+                else:
+                    self._clear_greedy_draft_cache()
+                    return {"greedy_draft_accept_cache_commit": False, "reason": "empty_committed_prefix"}
+
+            self._greedy_draft_cache = {
+                "cache_key": cache_key,
+                "tokens": tuple(committed_tokens),
+                "next_logits": next_logits.detach(),
+                "request_id": request_id,
+                "runner_id": runner_id,
+            }
+            return {
+                "greedy_draft_accept_cache_commit": True,
+                "request_id": str(request_id),
+                "runner_id": runner_id,
+                "accepted_token_count": len(accepted),
+                "bonus_token": None if bonus_token is None else int(bonus_token),
+                "cache_token_count": len(committed_tokens),
+                "cached_token_count_before": len(cached_tokens),
+                "common_prefix_len": common_prefix_len,
+                "retargeted_greedy_cache": tuple(committed_tokens) != cached_tokens,
+                "cache_seed_event": cache_events[-1] if cache_events else None,
+                "cache_seed_events": cache_events,
+            }
+
+    def commit_target_tree_acceptance(
+        self,
+        *,
+        request_id: str,
+        proposal_id: str | None,
+        prefix_ids: list[int],
+        accepted_tokens: list[int],
+        bonus_token: int | None,
+        accepted_node_ids: list[int] | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Advance the target verifier KV session after tree acceptance is known."""
+        import torch
+
+        with self._graph_lock:
+            metadata = {**dict(metadata or {}), "request_id": str(request_id)}
+            if proposal_id is not None:
+                metadata["proposal_id"] = str(proposal_id)
+            cache_key = _tree_target_session_cache_key(request_id=request_id, metadata=metadata)
+            prefix_tuple = tuple(int(token_id) for token_id in prefix_ids)
+            cached = self._target_session_cache
+            if cached is None:
+                return {"target_session_cache_commit": False, "reason": "no_target_session_cache"}
+            if str(cached.get("cache_key")) != cache_key:
+                return {
+                    "target_session_cache_commit": False,
+                    "reason": "cache_key_mismatch",
+                    "target_session_cache_key": cache_key,
+                    "cached_key": str(cached.get("cache_key")),
+                }
+            cached_tokens = tuple(int(token_id) for token_id in cached.get("tokens") or ())
+            if cached_tokens != prefix_tuple:
+                self._clear_target_session_cache()
+                return {
+                    "target_session_cache_commit": False,
+                    "reason": "prefix_tokens_not_exact",
+                    "cached_token_count": len(cached_tokens),
+                    "prefix_token_count": len(prefix_tuple),
+                }
+
+            committed_tokens = [
+                *[int(token_id) for token_id in prefix_ids],
+                *[int(token_id) for token_id in accepted_tokens],
+            ]
+            if bonus_token is not None:
+                committed_tokens.append(int(bonus_token))
+            if len(committed_tokens) >= int(self.max_len):
+                self._clear_target_session_cache()
+                return {"target_session_cache_commit": False, "reason": "max_len_exceeded"}
+
+            next_logits = cached.get("next_logits")
+            cache_events: list[dict[str, Any]] = []
+            accepted_count = len([int(token_id) for token_id in accepted_tokens])
+            accepted_node_id_list = [int(node_id) for node_id in list(accepted_node_ids or [])]
+            exact_path_metadata = self._try_use_exact_path_target_session(
+                cache_key=cache_key,
+                prefix_tuple=prefix_tuple,
+                accepted_node_ids=accepted_node_id_list,
+                accepted_count=accepted_count,
+            )
+            exact_path_accepted = bool(exact_path_metadata.get("target_session_exact_path_reused"))
+            gather_metadata: dict[str, Any] = {"target_tree_accepted_kv_gather": False, "reason": "exact_path_reused" if exact_path_accepted else "not_attempted"}
+            if not exact_path_accepted:
+                gather_metadata = self._try_gather_target_tree_accepted_path(
+                    cache_key=cache_key,
+                    prefix_tuple=prefix_tuple,
+                    accepted_node_ids=accepted_node_id_list,
+                    accepted_count=accepted_count,
+                )
+            gathered_accepted = bool(gather_metadata.get("target_tree_accepted_kv_gather"))
+            replay_start = len(prefix_tuple) + (accepted_count if (exact_path_accepted or gathered_accepted) else 0)
+            replay_tokens = committed_tokens[replay_start:]
+            for offset, token_id in enumerate(replay_tokens):
+                seq_index = replay_start + offset
+                next_logits, cache_event = self._forward_greedy_cache_token(
+                    torch,
+                    token_id=int(token_id),
+                    seq_index=seq_index,
+                    event_index=offset,
+                    prefix_len=seq_index,
+                )
+                cache_event.update(
+                    {
+                        "kind": "tree_target_session_cache_commit",
+                        "greedy_forward_kind": "qwen3_graph_target_session_cache_commit",
+                        "graph_greedy_draft": False,
+                        "target_session_cache_commit": True,
+                        "target_session_cache_key": cache_key,
+                    }
+                )
+                cache_events.append(cache_event)
+            if gathered_accepted and bonus_token is None and accepted_node_ids:
+                node_logits = dict((self._target_tree_forward_cache or {}).get("node_logits") or {})
+                next_logits = node_logits.get(int(list(accepted_node_ids)[-1]), next_logits)
+            if exact_path_accepted and bonus_token is None:
+                next_logits = (self._target_tree_forward_cache or {}).get("exact_path_next_logits", next_logits)
+            if next_logits is None:
+                self._clear_target_session_cache()
+                return {"target_session_cache_commit": False, "reason": "missing_next_logits"}
+
+            self._target_session_cache = {
+                "cache_key": cache_key,
+                "tokens": tuple(committed_tokens),
+                "next_logits": next_logits.detach().clone(),
+                "request_id": str(request_id),
+            }
+            return {
+                "target_session_cache_commit": True,
+                "target_session_cache_key": cache_key,
+                "accepted_token_count": len(accepted_tokens),
+                "bonus_token": None if bonus_token is None else int(bonus_token),
+                "cache_token_count": len(committed_tokens),
+                "replay_token_count": len(replay_tokens),
+                **exact_path_metadata,
+                **gather_metadata,
+                "cache_seed_events": cache_events,
+            }
+
+    def _try_use_exact_path_target_session(
+        self,
+        *,
+        cache_key: str,
+        prefix_tuple: tuple[int, ...],
+        accepted_node_ids: list[int],
+        accepted_count: int,
+    ) -> dict[str, Any]:
+        cached = self._target_tree_forward_cache
+        if accepted_count <= 0:
+            return {"target_session_exact_path_reused": True, "exact_path_reused_count": 0}
+        if cached is None:
+            return {"target_session_exact_path_reused": False, "reason": "missing_tree_forward_cache"}
+        if str(cached.get("cache_key")) != str(cache_key):
+            return {"target_session_exact_path_reused": False, "reason": "tree_forward_cache_key_mismatch"}
+        if tuple(int(token_id) for token_id in cached.get("prefix_tokens") or ()) != tuple(prefix_tuple):
+            return {"target_session_exact_path_reused": False, "reason": "tree_forward_prefix_mismatch"}
+        exact_node_ids = tuple(int(node_id) for node_id in cached.get("exact_path_node_ids") or ())
+        accepted_tuple = tuple(int(node_id) for node_id in accepted_node_ids)
+        if exact_node_ids[:accepted_count] != accepted_tuple:
+            return {
+                "target_session_exact_path_reused": False,
+                "reason": "exact_path_node_mismatch",
+                "exact_path_node_ids": list(exact_node_ids),
+                "accepted_node_ids": list(accepted_tuple),
+            }
+        if int(cached.get("exact_path_forward_count") or 0) < int(accepted_count):
+            return {
+                "target_session_exact_path_reused": False,
+                "reason": "exact_path_forward_count_too_small",
+                "exact_path_forward_count": int(cached.get("exact_path_forward_count") or 0),
+                "accepted_count": int(accepted_count),
+            }
+        return {
+            "target_session_exact_path_reused": True,
+            "exact_path_reused_count": int(accepted_count),
+            "exact_path_node_ids": list(accepted_tuple),
+        }
+
+    def _try_gather_target_tree_accepted_path(
+        self,
+        *,
+        cache_key: str,
+        prefix_tuple: tuple[int, ...],
+        accepted_node_ids: list[int],
+        accepted_count: int,
+    ) -> dict[str, Any]:
+        """Move accepted tree-node KV entries into the contiguous target session prefix."""
+        if not _env_flag("SPECPLATFORM_QWEN3_GRAPH_TREE_COMMIT_GATHER", False):
+            return {"target_tree_accepted_kv_gather": False, "reason": "disabled"}
+        if accepted_count <= 0:
+            return {"target_tree_accepted_kv_gather": True, "accepted_kv_gather_count": 0}
+        if len(accepted_node_ids) != int(accepted_count):
+            return {
+                "target_tree_accepted_kv_gather": False,
+                "reason": "accepted_node_count_mismatch",
+                "accepted_node_id_count": len(accepted_node_ids),
+                "accepted_token_count": int(accepted_count),
+            }
+        cached = self._target_tree_forward_cache
+        if cached is None:
+            return {"target_tree_accepted_kv_gather": False, "reason": "missing_tree_forward_cache"}
+        if str(cached.get("cache_key")) != str(cache_key):
+            return {
+                "target_tree_accepted_kv_gather": False,
+                "reason": "tree_forward_cache_key_mismatch",
+            }
+        if tuple(int(token_id) for token_id in cached.get("prefix_tokens") or ()) != tuple(prefix_tuple):
+            return {
+                "target_tree_accepted_kv_gather": False,
+                "reason": "tree_forward_prefix_mismatch",
+            }
+        node_positions = dict(cached.get("node_positions") or {})
+        source_positions: list[int] = []
+        for node_id in accepted_node_ids:
+            raw_position = node_positions.get(int(node_id))
+            if raw_position is None:
+                return {
+                    "target_tree_accepted_kv_gather": False,
+                    "reason": "accepted_node_missing_from_tree_forward_cache",
+                    "missing_node_id": int(node_id),
+                }
+            source_positions.append(int(raw_position))
+        destination_positions = [len(prefix_tuple) + index for index in range(len(source_positions))]
+        _copy_kv_cache_positions(
+            self.engine._past_key_values,
+            batch_index=0,
+            source_positions=source_positions,
+            destination_positions=destination_positions,
+        )
+        return {
+            "target_tree_accepted_kv_gather": True,
+            "accepted_kv_gather_count": len(source_positions),
+            "accepted_kv_gather_source_positions": source_positions,
+            "accepted_kv_gather_destination_positions": destination_positions,
+            "tree_forward_kind_for_gather": cached.get("tree_forward_kind"),
+        }
+
     def linear_verify_batch(self, requests: list[LinearForwardInput]) -> list[LinearForwardOutput]:
         """Verify linear drafts with the packed tree-attention graph path when possible."""
         if not requests:
@@ -1578,8 +2136,60 @@ class Qwen3GraphCausalLMRunner(CausalLMRunner):
             raise Qwen3GraphBackendUnavailable(
                 f"qwen3_graph verify token count exceeds captured max {self.max_graph_tokens}"
             )
+        backend_mode, _backend_mode_source = _linear_verify_backend_mode(requests)
+        if backend_mode in {"full_prefill", "single_full_prefill", "single_pass", "full"}:
+            return [
+                self._linear_verify_graph(
+                    request,
+                    batch_index=index,
+                    batch_size=len(requests),
+                    force_full_prefill=True,
+                )
+                for index, request in enumerate(requests)
+            ]
+        if backend_mode in {"session_block", "target_session_block", "block_session"}:
+            if len(requests) == 1:
+                return [
+                    self._linear_verify_graph_target_session_block(
+                        requests[0],
+                        batch_index=0,
+                        batch_size=1,
+                    )
+                ]
+            return [
+                self._linear_verify_graph(
+                    request,
+                    batch_index=index,
+                    batch_size=len(requests),
+                    force_full_prefill=True,
+                )
+                for index, request in enumerate(requests)
+            ]
         if self.batch_engine is not None:
-            return self._linear_verify_batch_tree_attention(requests)
+            batch_session_verify = _env_flag("SPECPLATFORM_QWEN3_GRAPH_LINEAR_BATCH_SESSION_VERIFY", True)
+            session_verify = _env_flag("SPECPLATFORM_QWEN3_GRAPH_LINEAR_SESSION_VERIFY", True)
+            has_request_ids = all(dict(request.metadata or {}).get("request_id") is not None for request in requests)
+            if (
+                backend_mode in {"auto", "session", "target_session", "batch_session", "exact_session"}
+                and batch_session_verify
+                and session_verify
+                and has_request_ids
+            ):
+                return self._linear_verify_batch_target_sessions(requests)
+            if backend_mode in {"tree", "chain_tree", "linear_tree_attention", "linear_tree_attention_batch"}:
+                return self._linear_verify_batch_tree_attention(requests)
+            if backend_mode in {"prefix", "linear_prefix", "linear_prefix_batch"}:
+                return self._linear_verify_batch_prefix_attention(requests)
+        if (
+            len(requests) == 1
+            and self.batch_engine is not None
+            and _env_flag("SPECPLATFORM_QWEN3_GRAPH_LINEAR_SINGLE_REQUEST_BATCH_PATH", False)
+        ):
+            return self._linear_verify_batch_grouped_by_draft_length(requests)
+        if len(requests) == 1:
+            return [self._linear_verify_graph(requests[0], batch_index=0, batch_size=1)]
+        if self.batch_engine is not None:
+            return self._linear_verify_batch_grouped_by_draft_length(requests)
         return [
             self._linear_verify_graph(request, batch_index=index, batch_size=len(requests))
             for index, request in enumerate(requests)
@@ -1587,6 +2197,11 @@ class Qwen3GraphCausalLMRunner(CausalLMRunner):
 
     def reset(self, request_id: str | None = None) -> None:
         del request_id
+        self._clear_greedy_draft_cache()
+        self._clear_target_linear_session_cache()
+        self._clear_target_linear_batch_session_cache()
+        self._clear_target_session_cache()
+        self._clear_target_tree_forward_cache()
         self.engine.reset()
         if self.batch_engine is not None:
             self.batch_engine.reset()
@@ -1638,7 +2253,32 @@ class Qwen3GraphCausalLMRunner(CausalLMRunner):
                 raise Qwen3GraphBackendUnavailable(
                     f"qwen3_graph tree node count {len(request.nodes)} exceeds captured max {self.max_graph_tokens}"
                 )
-        return self._tree_forward_batch_graph(requests)
+        verify_mode, _verify_mode_source = _tree_forward_verify_mode(requests)
+        with self._graph_lock:
+            if verify_mode in {"batch", "tree_batch", "tree_attention_batch", "packed_batch", "default"}:
+                return self._tree_forward_batch_graph(requests)
+            if verify_mode in {"full_prefill", "tree_full_prefill", "packed_prefill"}:
+                if len(requests) > 1 and _env_flag("SPECPLATFORM_QWEN3_GRAPH_TREE_FULL_PREFILL_BATCH", False):
+                    return self._tree_forward_batch_graph_full_prefill(requests)
+                return [
+                    self._tree_forward_graph_full_prefill(
+                        request,
+                        batch_index=index,
+                        batch_size=len(requests),
+                    )
+                    for index, request in enumerate(requests)
+                ]
+            if verify_mode in {"session_single_pass", "single_pass_session", "session_tree_attention"}:
+                if len(requests) != 1:
+                    raise Qwen3GraphBackendUnavailable(
+                        "qwen3_graph session single-pass tree verify currently supports one request per target session"
+                    )
+                return [self._tree_forward_graph_session_single_pass(requests[0])]
+            if verify_mode in {"depth", "depth_staged", "staged"}:
+                if len(requests) == 1:
+                    return [self._tree_forward_graph_depth_staged(requests[0])]
+                return self._tree_forward_batch_graph_depth_staged(requests)
+            return self._tree_forward_batch_graph(requests)
 
     def _linear_verify_graph(
         self,
@@ -1646,6 +2286,7 @@ class Qwen3GraphCausalLMRunner(CausalLMRunner):
         *,
         batch_index: int,
         batch_size: int,
+        force_full_prefill: bool = False,
     ) -> LinearForwardOutput:
         if not request.prefix_ids:
             raise ValueError("qwen3_graph linear verification requires a non-empty prefix.")
@@ -1654,43 +2295,1017 @@ class Qwen3GraphCausalLMRunner(CausalLMRunner):
             raise Qwen3GraphBackendUnavailable(
                 f"qwen3_graph verify token count {len(draft_tokens)} exceeds captured max {self.max_graph_tokens}"
             )
+        if not force_full_prefill:
+            backend_mode, _backend_mode_source = _linear_verify_backend_mode([request])
+            if backend_mode in {"session_block", "target_session_block", "block_session"}:
+                return self._linear_verify_graph_target_session_block(
+                    request,
+                    batch_index=batch_index,
+                    batch_size=batch_size,
+                )
+            if (
+                backend_mode in {"auto", "session", "target_session", "batch_session", "exact_session"}
+                and _env_flag("SPECPLATFORM_QWEN3_GRAPH_LINEAR_SESSION_VERIFY", True)
+                and dict(request.metadata or {}).get("request_id") is not None
+            ):
+                return self._linear_verify_graph_target_session(
+                    request,
+                    batch_index=batch_index,
+                    batch_size=batch_size,
+                )
+        logits = self._verify_path_logits(prefix_ids=list(request.prefix_ids), draft_tokens=draft_tokens)
+        import torch
 
-        working_prefix = [int(token_id) for token_id in request.prefix_ids]
-        draft_target_tokens: list[int] = []
-        matched_all = True
-        target_forward_call_count = 0
-        for draft_token in draft_tokens:
-            target_token = self._greedy_next_token_graph(working_prefix)
-            target_forward_call_count += 1
-            draft_target_tokens.append(target_token)
-            if int(target_token) != int(draft_token):
-                matched_all = False
-                break
-            working_prefix.append(int(draft_token))
-        bonus_token = None
-        if request.allow_bonus and matched_all:
-            bonus_token = self._greedy_next_token_graph(working_prefix)
-            target_forward_call_count += 1
+        predictions = [int(token_id) for token_id in torch.argmax(logits.detach().float(), dim=-1)[0].cpu().tolist()]
+        draft_target_tokens = predictions[: len(draft_tokens)]
+        matched_all = all(int(target) == int(draft) for target, draft in zip(draft_target_tokens, draft_tokens))
+        bonus_token = predictions[len(draft_tokens)] if request.allow_bonus and matched_all else None
+        target_forward_call_count = 1
         return LinearForwardOutput(
             draft_target_tokens=draft_target_tokens,
             bonus_token=bonus_token,
             metadata={
-                "linear_forward_kind": "linear_prefix_step_qwen3_graph",
-                "linear_forward_batch_kind": "linear_prefix_step_qwen3_graph",
+                "linear_forward_kind": "linear_full_prefill_qwen3_graph",
+                "linear_forward_batch_kind": "linear_full_prefill_qwen3_graph",
                 "batch_index": batch_index,
                 "batch_size": batch_size,
                 "draft_token_count": len(draft_tokens),
                 "graph_verify_token_count": len(draft_target_tokens),
                 "graph_output_token_count": len(draft_target_tokens) + (1 if bonus_token is not None else 0),
                 "graph_prefill_token_count": len(request.prefix_ids),
+                "graph_sequence_token_count": len(request.prefix_ids) + len(draft_tokens),
                 "target_forward_call_count": target_forward_call_count,
-                "single_pass_linear_verify": False,
+                "single_pass_linear_verify": True,
+                "full_prefill_linear_verify": True,
                 "causal_safe_prefix_batch": True,
                 "explicit_kv_cache": True,
-                "cuda_graph": True,
+                "cuda_graph": False,
                 "max_graph_tokens": self.max_graph_tokens,
             },
         )
+
+    def _linear_verify_graph_target_session_block(
+        self,
+        request: LinearForwardInput,
+        *,
+        batch_index: int,
+        batch_size: int,
+    ) -> LinearForwardOutput:
+        """Verify a draft block against a reusable target KV session.
+
+        The cached prefix logits verify the first draft token.  When that token
+        matches, one tail forward over the draft block verifies the remaining
+        draft tokens and produces the optional bonus token.  On a later
+        mismatch the current response is still causal-correct, but the session
+        cache is dropped because the tail forward also wrote rejected draft
+        tokens past the accepted prefix.
+        """
+        if not request.prefix_ids:
+            raise ValueError("qwen3_graph linear session-block verification requires a non-empty prefix.")
+        draft_tokens = [int(token_id) for token_id in request.draft_tokens]
+        if len(draft_tokens) > int(self.max_graph_tokens):
+            raise Qwen3GraphBackendUnavailable(
+                f"qwen3_graph verify token count {len(draft_tokens)} exceeds captured max {self.max_graph_tokens}"
+            )
+        if len(request.prefix_ids) + len(draft_tokens) + (1 if request.allow_bonus else 0) > int(self.max_len):
+            raise Qwen3GraphBackendUnavailable("qwen3_graph linear session-block length exceeds cache max")
+
+        import torch
+
+        with self._graph_lock:
+            self._clear_greedy_draft_cache()
+            prefix_ids = [int(token_id) for token_id in request.prefix_ids]
+            metadata = dict(request.metadata or {})
+            cache_key = _linear_target_session_cache_key(
+                request_id=metadata.get("request_id"),
+                metadata=metadata,
+            )
+            prefix_tuple = tuple(prefix_ids)
+            cached = self._target_linear_session_cache
+            cache_reused = (
+                cached is not None
+                and str(cached.get("cache_key")) == cache_key
+                and tuple(int(token_id) for token_id in cached.get("tokens") or ()) == prefix_tuple
+                and cached.get("next_logits") is not None
+            )
+            forward_events: list[dict[str, Any]] = []
+            if cache_reused:
+                next_logits = cached["next_logits"].detach()
+                prefill_forwarded_token_count = 0
+                cache_reset_reason = None
+            else:
+                cache_reset_reason = "empty_cache"
+                if cached is not None and str(cached.get("cache_key")) != cache_key:
+                    cache_reset_reason = "cache_key_mismatch"
+                elif cached is not None:
+                    cache_reset_reason = "prefix_tokens_not_exact"
+                self._clear_target_linear_session_cache()
+                self.engine.reset()
+                input_ids = torch.tensor([prefix_ids], dtype=torch.long, device=self.device)
+                position_ids = torch.arange(len(prefix_ids), dtype=torch.long, device=self.device).unsqueeze(0)
+                cache_seq_indices = torch.arange(len(prefix_ids), dtype=torch.long, device=self.device)
+                attention_mask = _causal_allow_mask(
+                    torch,
+                    query_seq_indices=cache_seq_indices,
+                    max_len=self.max_len,
+                    dtype=self.model.dtype,
+                    device=self.device,
+                )
+                prefill_start_ns = perf_counter_ns()
+                prefix_logits = self.engine.prefill(
+                    input_ids=input_ids,
+                    position_ids=position_ids,
+                    batch_idx=0,
+                    cache_seq_indices=cache_seq_indices,
+                    attention_mask=attention_mask,
+                )
+                prefill_end_ns = perf_counter_ns()
+                next_logits = prefix_logits[0, -1].detach().clone()
+                prefill_forwarded_token_count = len(prefix_ids)
+                forward_events.append(
+                    {
+                        "kind": "linear_target_session_block_prefill",
+                        "greedy_forward_kind": "qwen3_graph_linear_target_session_block_prefill",
+                        "target_session_cache_key": cache_key,
+                        "prefix_len": len(prefix_ids),
+                        "token_id": int(prefix_ids[-1]),
+                        "start_ns": prefill_start_ns,
+                        "end_ns": prefill_end_ns,
+                        "duration_ms": _duration_ms(prefill_start_ns, prefill_end_ns),
+                        "linear_session_verify": True,
+                        "linear_session_block_verify": True,
+                        "explicit_kv_cache": True,
+                        "cuda_graph": False,
+                    }
+                )
+
+            committed_tokens = list(prefix_ids)
+            draft_target_tokens: list[int] = []
+            accepted_count = 0
+            mismatch_at: int | None = None
+            bonus_token: int | None = None
+            next_logits_for_cache = next_logits
+            cache_valid = True
+
+            if not draft_tokens:
+                if request.allow_bonus:
+                    bonus_token = int(torch.argmax(next_logits.detach().float()).item())
+                    next_logits_for_cache, event = self._forward_greedy_cache_token(
+                        torch,
+                        token_id=bonus_token,
+                        seq_index=len(committed_tokens),
+                        event_index=len(forward_events),
+                        prefix_len=len(committed_tokens),
+                    )
+                    event.update(
+                        {
+                            "kind": "linear_target_session_block_bonus_commit",
+                            "greedy_forward_kind": "qwen3_graph_linear_target_session_block_commit",
+                            "target_session_cache_key": cache_key,
+                            "linear_session_verify": True,
+                            "linear_session_block_verify": True,
+                            "graph_greedy_draft": False,
+                        }
+                    )
+                    forward_events.append(event)
+                    committed_tokens.append(bonus_token)
+                self._target_linear_session_cache = {
+                    "cache_key": cache_key,
+                    "tokens": tuple(committed_tokens),
+                    "next_logits": next_logits_for_cache.detach().clone(),
+                    "request_id": metadata.get("request_id"),
+                }
+                return LinearForwardOutput(
+                    draft_target_tokens=[],
+                    bonus_token=bonus_token if request.allow_bonus else None,
+                    metadata=self._linear_session_block_metadata(
+                        batch_index=batch_index,
+                        batch_size=batch_size,
+                        draft_token_count=0,
+                        graph_verify_token_count=0,
+                        graph_output_token_count=1 if bonus_token is not None else 0,
+                        graph_prefill_token_count=len(prefix_ids),
+                        graph_prefill_forwarded_token_count=prefill_forwarded_token_count,
+                        graph_sequence_token_count=len(committed_tokens),
+                        logical_target_forward_call_count=1,
+                        maintenance_forward_call_count=len(forward_events),
+                        cache_key=cache_key,
+                        cache_reused=cache_reused,
+                        cache_valid=True,
+                        cache_token_count=len(committed_tokens),
+                        cache_reset_reason=cache_reset_reason,
+                        mismatch_at=None,
+                        forward_events=forward_events,
+                    ),
+                )
+
+            first_target = int(torch.argmax(next_logits.detach().float()).item())
+            draft_target_tokens.append(first_target)
+            if first_target != int(draft_tokens[0]):
+                mismatch_at = 0
+                bonus_token = first_target
+                next_logits_for_cache, event = self._forward_greedy_cache_token(
+                    torch,
+                    token_id=first_target,
+                    seq_index=len(committed_tokens),
+                    event_index=len(forward_events),
+                    prefix_len=len(committed_tokens),
+                )
+                event.update(
+                    {
+                        "kind": "linear_target_session_block_mismatch_commit",
+                        "greedy_forward_kind": "qwen3_graph_linear_target_session_block_commit",
+                        "target_session_cache_key": cache_key,
+                        "linear_session_verify": True,
+                        "linear_session_block_verify": True,
+                        "graph_greedy_draft": False,
+                    }
+                )
+                forward_events.append(event)
+                committed_tokens.append(first_target)
+            else:
+                accepted_count = 1
+                tail_logits = self._linear_session_block_tail_forward(
+                    torch,
+                    draft_tokens=draft_tokens,
+                    prefix_len=len(prefix_ids),
+                    forward_events=forward_events,
+                    cache_key=cache_key,
+                )
+                tail_predictions = [
+                    int(token_id)
+                    for token_id in torch.argmax(tail_logits.detach().float(), dim=-1)[0].cpu().tolist()
+                ]
+                for draft_index in range(1, len(draft_tokens)):
+                    target_token = int(tail_predictions[draft_index - 1])
+                    draft_target_tokens.append(target_token)
+                    if target_token != int(draft_tokens[draft_index]):
+                        mismatch_at = int(draft_index)
+                        bonus_token = target_token
+                        committed_tokens.extend(int(token_id) for token_id in draft_tokens[:draft_index])
+                        committed_tokens.append(target_token)
+                        cache_valid = False
+                        self._clear_target_linear_session_cache()
+                        break
+                    accepted_count += 1
+                if mismatch_at is None:
+                    committed_tokens.extend(draft_tokens)
+                    next_logits_for_cache = tail_logits[0, len(draft_tokens) - 1].detach().clone()
+                    if request.allow_bonus:
+                        bonus_token = int(tail_predictions[len(draft_tokens) - 1])
+                        next_logits_for_cache, event = self._forward_greedy_cache_token(
+                            torch,
+                            token_id=bonus_token,
+                            seq_index=len(committed_tokens),
+                            event_index=len(forward_events),
+                            prefix_len=len(committed_tokens),
+                        )
+                        event.update(
+                            {
+                                "kind": "linear_target_session_block_bonus_commit",
+                                "greedy_forward_kind": "qwen3_graph_linear_target_session_block_commit",
+                                "target_session_cache_key": cache_key,
+                                "linear_session_verify": True,
+                                "linear_session_block_verify": True,
+                                "graph_greedy_draft": False,
+                            }
+                        )
+                        forward_events.append(event)
+                        committed_tokens.append(bonus_token)
+
+            matched_all = mismatch_at is None and accepted_count == len(draft_tokens)
+            if cache_valid:
+                self._target_linear_session_cache = {
+                    "cache_key": cache_key,
+                    "tokens": tuple(committed_tokens),
+                    "next_logits": next_logits_for_cache.detach().clone(),
+                    "request_id": metadata.get("request_id"),
+                }
+            else:
+                self._clear_target_linear_session_cache()
+            return LinearForwardOutput(
+                draft_target_tokens=draft_target_tokens,
+                bonus_token=bonus_token if matched_all and request.allow_bonus else None,
+                metadata=self._linear_session_block_metadata(
+                    batch_index=batch_index,
+                    batch_size=batch_size,
+                    draft_token_count=len(draft_tokens),
+                    graph_verify_token_count=len(draft_target_tokens),
+                    graph_output_token_count=len(draft_target_tokens)
+                    + (1 if matched_all and request.allow_bonus and bonus_token is not None else 0),
+                    graph_prefill_token_count=len(prefix_ids),
+                    graph_prefill_forwarded_token_count=prefill_forwarded_token_count,
+                    graph_sequence_token_count=len(committed_tokens),
+                    logical_target_forward_call_count=1,
+                    maintenance_forward_call_count=len(forward_events),
+                    cache_key=cache_key,
+                    cache_reused=cache_reused,
+                    cache_valid=cache_valid,
+                    cache_token_count=len(committed_tokens) if cache_valid else 0,
+                    cache_reset_reason=cache_reset_reason,
+                    mismatch_at=mismatch_at,
+                    forward_events=forward_events,
+                ),
+            )
+
+    def _linear_session_block_tail_forward(
+        self,
+        torch: Any,
+        *,
+        draft_tokens: list[int],
+        prefix_len: int,
+        forward_events: list[dict[str, Any]],
+        cache_key: str,
+    ) -> Any:
+        input_ids = torch.tensor([draft_tokens], dtype=torch.long, device=self.device)
+        position_ids = torch.arange(
+            int(prefix_len),
+            int(prefix_len) + len(draft_tokens),
+            dtype=torch.long,
+            device=self.device,
+        ).unsqueeze(0)
+        cache_batch_indices = torch.zeros((len(draft_tokens),), dtype=torch.long, device=self.device)
+        cache_seq_indices = torch.arange(
+            int(prefix_len),
+            int(prefix_len) + len(draft_tokens),
+            dtype=torch.long,
+            device=self.device,
+        )
+        attention_mask = _causal_allow_mask(
+            torch,
+            query_seq_indices=cache_seq_indices,
+            max_len=self.max_len,
+            dtype=self.model.dtype,
+            device=self.device,
+        )
+        start_ns = perf_counter_ns()
+        logits = self.engine.forward(
+            input_ids=input_ids,
+            position_ids=position_ids,
+            cache_batch_indices=cache_batch_indices,
+            cache_seq_indices=cache_seq_indices,
+            attention_mask=attention_mask,
+        )
+        end_ns = perf_counter_ns()
+        forward_events.append(
+            {
+                "kind": "linear_target_session_block_tail",
+                "greedy_forward_kind": "qwen3_graph_linear_target_session_block_tail",
+                "target_session_cache_key": cache_key,
+                "prefix_len": int(prefix_len),
+                "draft_token_count": len(draft_tokens),
+                "start_ns": start_ns,
+                "end_ns": end_ns,
+                "duration_ms": _duration_ms(start_ns, end_ns),
+                "linear_session_verify": True,
+                "linear_session_block_verify": True,
+                "graph_greedy_draft": False,
+                "explicit_kv_cache": True,
+                "cuda_graph": True,
+            }
+        )
+        return logits
+
+    def _linear_session_block_metadata(
+        self,
+        *,
+        batch_index: int,
+        batch_size: int,
+        draft_token_count: int,
+        graph_verify_token_count: int,
+        graph_output_token_count: int,
+        graph_prefill_token_count: int,
+        graph_prefill_forwarded_token_count: int,
+        graph_sequence_token_count: int,
+        logical_target_forward_call_count: int,
+        maintenance_forward_call_count: int,
+        cache_key: str,
+        cache_reused: bool,
+        cache_valid: bool,
+        cache_token_count: int,
+        cache_reset_reason: str | None,
+        mismatch_at: int | None,
+        forward_events: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        return {
+            "linear_forward_kind": "linear_target_session_block_qwen3_graph",
+            "linear_forward_batch_kind": "linear_target_session_block_qwen3_graph",
+            "batch_index": batch_index,
+            "batch_size": batch_size,
+            "draft_token_count": draft_token_count,
+            "graph_verify_token_count": graph_verify_token_count,
+            "graph_output_token_count": graph_output_token_count,
+            "graph_prefill_token_count": graph_prefill_token_count,
+            "graph_prefill_forwarded_token_count": graph_prefill_forwarded_token_count,
+            "graph_sequence_token_count": graph_sequence_token_count,
+            "target_forward_call_count": logical_target_forward_call_count,
+            "target_session_maintenance_forward_call_count": maintenance_forward_call_count,
+            "target_session_cache_key": cache_key,
+            "target_session_cache_reused": cache_reused,
+            "target_session_cache_valid": cache_valid,
+            "target_session_cache_token_count": cache_token_count,
+            "target_session_cache_reset_reason": cache_reset_reason,
+            "linear_session_verify": True,
+            "linear_session_block_verify": True,
+            "linear_early_mismatch_return": mismatch_at is not None,
+            "linear_early_mismatch_at": mismatch_at,
+            "single_pass_linear_verify": True,
+            "full_prefill_linear_verify": False,
+            "causal_safe_prefix_batch": True,
+            "explicit_kv_cache": True,
+            "cuda_graph": True,
+            "max_graph_tokens": self.max_graph_tokens,
+            "target_forward_events": forward_events,
+        }
+
+    def _linear_verify_graph_target_session(
+        self,
+        request: LinearForwardInput,
+        *,
+        batch_index: int,
+        batch_size: int,
+    ) -> LinearForwardOutput:
+        """Verify a linear draft on the same continuous target KV track as target-only."""
+        import torch
+
+        with self._graph_lock:
+            self._clear_greedy_draft_cache()
+            prefix_ids = [int(token_id) for token_id in request.prefix_ids]
+            draft_tokens = [int(token_id) for token_id in request.draft_tokens]
+            metadata = dict(request.metadata or {})
+            cache_key = _linear_target_session_cache_key(
+                request_id=metadata.get("request_id"),
+                metadata=metadata,
+            )
+            prefix_tuple = tuple(prefix_ids)
+            cached = self._target_linear_session_cache
+            cache_reused = (
+                cached is not None
+                and str(cached.get("cache_key")) == cache_key
+                and tuple(int(token_id) for token_id in cached.get("tokens") or ()) == prefix_tuple
+                and cached.get("next_logits") is not None
+            )
+            forward_events: list[dict[str, Any]] = []
+            if cache_reused:
+                next_logits = cached["next_logits"].detach()
+                prefill_forwarded_token_count = 0
+                cache_reset_reason = None
+            else:
+                cache_reset_reason = "empty_cache"
+                if cached is not None and str(cached.get("cache_key")) != cache_key:
+                    cache_reset_reason = "cache_key_mismatch"
+                elif cached is not None:
+                    cache_reset_reason = "prefix_tokens_not_exact"
+                self._clear_target_linear_session_cache()
+                self.engine.reset()
+                input_ids = torch.tensor([prefix_ids], dtype=torch.long, device=self.device)
+                position_ids = torch.arange(len(prefix_ids), dtype=torch.long, device=self.device).unsqueeze(0)
+                cache_seq_indices = torch.arange(len(prefix_ids), dtype=torch.long, device=self.device)
+                attention_mask = _causal_allow_mask(
+                    torch,
+                    query_seq_indices=cache_seq_indices,
+                    max_len=self.max_len,
+                    dtype=self.model.dtype,
+                    device=self.device,
+                )
+                prefill_start_ns = perf_counter_ns()
+                prefix_logits = self.engine.prefill(
+                    input_ids=input_ids,
+                    position_ids=position_ids,
+                    batch_idx=0,
+                    cache_seq_indices=cache_seq_indices,
+                    attention_mask=attention_mask,
+                )
+                prefill_end_ns = perf_counter_ns()
+                next_logits = prefix_logits[0, -1].detach().clone()
+                prefill_forwarded_token_count = len(prefix_ids)
+                forward_events.append(
+                    {
+                        "kind": "linear_target_session_prefill",
+                        "greedy_forward_kind": "qwen3_graph_linear_target_session_prefill",
+                        "target_session_cache_key": cache_key,
+                        "prefix_len": len(prefix_ids),
+                        "token_id": int(prefix_ids[-1]),
+                        "start_ns": prefill_start_ns,
+                        "end_ns": prefill_end_ns,
+                        "duration_ms": _duration_ms(prefill_start_ns, prefill_end_ns),
+                        "linear_session_verify": True,
+                        "explicit_kv_cache": True,
+                        "cuda_graph": False,
+                    }
+                )
+
+            committed_tokens = list(prefix_ids)
+            draft_target_tokens: list[int] = []
+            accepted_count = 0
+            mismatch_at: int | None = None
+            bonus_token: int | None = None
+
+            for token_index, draft_token in enumerate(draft_tokens):
+                target_token = int(torch.argmax(next_logits.detach().float()).item())
+                draft_target_tokens.append(target_token)
+                if target_token != int(draft_token):
+                    mismatch_at = int(token_index)
+                    bonus_token = target_token
+                    next_logits, event = self._forward_greedy_cache_token(
+                        torch,
+                        token_id=target_token,
+                        seq_index=len(committed_tokens),
+                        event_index=len(forward_events),
+                        prefix_len=len(committed_tokens),
+                    )
+                    event.update(
+                        {
+                            "kind": "linear_target_session_mismatch_commit",
+                            "greedy_forward_kind": "qwen3_graph_linear_target_session_commit",
+                            "target_session_cache_key": cache_key,
+                            "linear_session_verify": True,
+                            "graph_greedy_draft": False,
+                        }
+                    )
+                    forward_events.append(event)
+                    committed_tokens.append(target_token)
+                    break
+                committed_tokens.append(int(draft_token))
+                accepted_count += 1
+                next_logits, event = self._forward_greedy_cache_token(
+                    torch,
+                    token_id=int(draft_token),
+                    seq_index=len(committed_tokens) - 1,
+                    event_index=len(forward_events),
+                    prefix_len=len(committed_tokens) - 1,
+                )
+                event.update(
+                    {
+                        "kind": "linear_target_session_accept_decode",
+                        "greedy_forward_kind": "qwen3_graph_linear_target_session_decode",
+                        "target_session_cache_key": cache_key,
+                        "linear_session_verify": True,
+                        "graph_greedy_draft": False,
+                    }
+                )
+                forward_events.append(event)
+
+            matched_all = mismatch_at is None and accepted_count == len(draft_tokens)
+            if matched_all and request.allow_bonus:
+                bonus_token = int(torch.argmax(next_logits.detach().float()).item())
+                next_logits, event = self._forward_greedy_cache_token(
+                    torch,
+                    token_id=bonus_token,
+                    seq_index=len(committed_tokens),
+                    event_index=len(forward_events),
+                    prefix_len=len(committed_tokens),
+                )
+                event.update(
+                    {
+                        "kind": "linear_target_session_bonus_commit",
+                        "greedy_forward_kind": "qwen3_graph_linear_target_session_commit",
+                        "target_session_cache_key": cache_key,
+                        "linear_session_verify": True,
+                        "graph_greedy_draft": False,
+                    }
+                )
+                forward_events.append(event)
+                committed_tokens.append(bonus_token)
+
+            self._target_linear_session_cache = {
+                "cache_key": cache_key,
+                "tokens": tuple(committed_tokens),
+                "next_logits": next_logits.detach().clone(),
+                "request_id": metadata.get("request_id"),
+            }
+            return LinearForwardOutput(
+                draft_target_tokens=draft_target_tokens,
+                bonus_token=bonus_token if matched_all and request.allow_bonus else None,
+                metadata={
+                    "linear_forward_kind": "linear_target_session_qwen3_graph",
+                    "linear_forward_batch_kind": "linear_target_session_qwen3_graph",
+                    "batch_index": batch_index,
+                    "batch_size": batch_size,
+                    "draft_token_count": len(draft_tokens),
+                    "graph_verify_token_count": len(draft_target_tokens),
+                    "graph_output_token_count": len(draft_target_tokens)
+                    + (1 if matched_all and request.allow_bonus and bonus_token is not None else 0),
+                    "graph_prefill_token_count": len(prefix_ids),
+                    "graph_prefill_forwarded_token_count": prefill_forwarded_token_count,
+                    "graph_sequence_token_count": len(committed_tokens),
+                    "target_forward_call_count": len(forward_events),
+                    "target_session_cache_key": cache_key,
+                    "target_session_cache_reused": cache_reused,
+                    "target_session_cache_token_count": len(committed_tokens),
+                    "target_session_cache_reset_reason": cache_reset_reason,
+                    "linear_session_verify": True,
+                    "linear_early_mismatch_return": mismatch_at is not None,
+                    "linear_early_mismatch_at": mismatch_at,
+                    "single_pass_linear_verify": False,
+                    "full_prefill_linear_verify": False,
+                    "causal_safe_prefix_batch": True,
+                    "explicit_kv_cache": True,
+                    "cuda_graph": False,
+                    "max_graph_tokens": self.max_graph_tokens,
+                    "target_forward_events": forward_events,
+                },
+            )
+
+    def _linear_verify_batch_target_sessions(self, requests: list[LinearForwardInput]) -> list[LinearForwardOutput]:
+        """Verify batched linear drafts while preserving per-request target KV sessions."""
+        import torch
+
+        if not requests:
+            return []
+        if self.batch_engine is None:
+            return [
+                self._linear_verify_graph(request, batch_index=index, batch_size=len(requests))
+                for index, request in enumerate(requests)
+            ]
+        if len(requests) > int(self.max_graph_batch_size):
+            raise Qwen3GraphBackendUnavailable(
+                f"qwen3_graph linear batch size {len(requests)} exceeds captured batch size {self.max_graph_batch_size}"
+            )
+        seen_cache_keys: set[str] = set()
+        for request in requests:
+            if not request.prefix_ids:
+                raise ValueError("qwen3_graph linear batch session requires non-empty prefixes.")
+            metadata = dict(request.metadata or {})
+            cache_key = _linear_target_session_cache_key(
+                request_id=metadata.get("request_id"),
+                metadata=metadata,
+            )
+            if cache_key in seen_cache_keys:
+                raise Qwen3GraphBackendUnavailable(
+                    "qwen3_graph linear batch session requires at most one proposal per target session"
+                )
+            seen_cache_keys.add(cache_key)
+            draft_tokens = [int(token_id) for token_id in request.draft_tokens]
+            if len(draft_tokens) > int(self.max_graph_tokens):
+                raise Qwen3GraphBackendUnavailable(
+                    f"qwen3_graph verify token count {len(draft_tokens)} exceeds captured max {self.max_graph_tokens}"
+                )
+            if len(request.prefix_ids) + len(draft_tokens) + (1 if request.allow_bonus else 0) > int(self.max_len):
+                raise Qwen3GraphBackendUnavailable(
+                    "qwen3_graph linear batch session length exceeds cache max"
+                )
+
+        max_group_size, max_group_size_source = _linear_batch_session_max_group_size(requests)
+
+        with self._graph_lock:
+            self._clear_greedy_draft_cache()
+            cache = self._target_linear_batch_session_cache
+            if cache is None:
+                cache = {"sessions": {}, "row_keys": {}, "next_use": 0}
+                self._target_linear_batch_session_cache = cache
+            sessions: dict[str, dict[str, Any]] = cache.setdefault("sessions", {})
+            row_keys: dict[int, str] = cache.setdefault("row_keys", {})
+            active_keys = set(seen_cache_keys)
+            dtype = self.model.dtype
+            device = self.device
+            pad_token_id = _pad_token_id(self.tokenizer, self.model)
+            shared_forward_id = f"linear_target_batch_session_qwen3_graph:{perf_counter_ns()}:{len(requests)}"
+            states: list[dict[str, Any]] = []
+            decode_group_sizes: list[int] = []
+            decode_group_seq_indices: list[int] = []
+            decode_group_durations_ms: list[float] = []
+
+            for index, request in enumerate(requests):
+                prefix_ids = [int(token_id) for token_id in request.prefix_ids]
+                draft_tokens = [int(token_id) for token_id in request.draft_tokens]
+                metadata = dict(request.metadata or {})
+                cache_key = _linear_target_session_cache_key(
+                    request_id=metadata.get("request_id"),
+                    metadata=metadata,
+                )
+                prefix_tuple = tuple(prefix_ids)
+                cached = sessions.get(cache_key)
+                cache_reused = (
+                    cached is not None
+                    and tuple(int(token_id) for token_id in cached.get("tokens") or ()) == prefix_tuple
+                    and cached.get("next_logits") is not None
+                    and cached.get("row_index") is not None
+                )
+                forward_events: list[dict[str, Any]] = []
+                if cache_reused:
+                    row_index = int(cached["row_index"])
+                    next_logits = cached["next_logits"].detach().clone()
+                    prefill_forwarded_token_count = 0
+                    cache_reset_reason = None
+                else:
+                    cache_reset_reason = "empty_cache"
+                    if cached is not None:
+                        cache_reset_reason = "prefix_tokens_not_exact"
+                        row_index = int(cached["row_index"])
+                    else:
+                        row_index = self._allocate_target_linear_batch_row(
+                            torch,
+                            sessions=sessions,
+                            row_keys=row_keys,
+                            active_keys=active_keys,
+                        )
+                    self._clear_target_linear_batch_row(torch, row_index)
+                    input_ids = torch.tensor([prefix_ids], dtype=torch.long, device=device)
+                    position_ids = torch.arange(len(prefix_ids), dtype=torch.long, device=device).unsqueeze(0)
+                    cache_seq_indices = torch.arange(len(prefix_ids), dtype=torch.long, device=device)
+                    attention_mask = _causal_allow_mask(
+                        torch,
+                        query_seq_indices=cache_seq_indices,
+                        max_len=self.max_len,
+                        dtype=dtype,
+                        device=device,
+                    )
+                    prefill_start_ns = perf_counter_ns()
+                    prefix_logits = self.batch_engine.prefill(
+                        input_ids=input_ids,
+                        position_ids=position_ids,
+                        batch_idx=row_index,
+                        cache_seq_indices=cache_seq_indices,
+                        attention_mask=attention_mask,
+                    )
+                    prefill_end_ns = perf_counter_ns()
+                    next_logits = prefix_logits[0, -1].detach().clone()
+                    prefill_forwarded_token_count = len(prefix_ids)
+                    sessions[cache_key] = {
+                        "cache_key": cache_key,
+                        "row_index": row_index,
+                        "tokens": prefix_tuple,
+                        "next_logits": next_logits.detach().clone(),
+                        "request_id": metadata.get("request_id"),
+                        "last_use": int(cache.get("next_use", 0)),
+                    }
+                    row_keys[int(row_index)] = cache_key
+                    forward_events.append(
+                        {
+                            "kind": "linear_target_batch_session_prefill",
+                            "greedy_forward_kind": "qwen3_graph_linear_target_batch_session_prefill",
+                            "target_session_cache_key": cache_key,
+                            "target_session_row_index": int(row_index),
+                            "prefix_len": len(prefix_ids),
+                            "token_id": int(prefix_ids[-1]),
+                            "start_ns": prefill_start_ns,
+                            "end_ns": prefill_end_ns,
+                            "duration_ms": _duration_ms(prefill_start_ns, prefill_end_ns),
+                            "linear_session_verify": True,
+                            "linear_batch_session_verify": True,
+                            "explicit_kv_cache": True,
+                            "cuda_graph": False,
+                        }
+                    )
+
+                states.append(
+                    {
+                        "request": request,
+                        "request_index": index,
+                        "cache_key": cache_key,
+                        "row_index": int(row_index),
+                        "prefix_ids": prefix_ids,
+                        "draft_tokens": draft_tokens,
+                        "committed_tokens": list(prefix_ids),
+                        "next_logits": next_logits.detach().clone(),
+                        "draft_target_tokens": [],
+                        "bonus_token": None,
+                        "accepted_count": 0,
+                        "mismatch_at": None,
+                        "finished": False,
+                        "cache_reused": bool(cache_reused),
+                        "cache_reset_reason": cache_reset_reason,
+                        "prefill_forwarded_token_count": prefill_forwarded_token_count,
+                        "forward_events": forward_events,
+                    }
+                )
+
+            def run_session_decode(feed_specs: list[dict[str, Any]]) -> None:
+                if not feed_specs:
+                    return
+                grouped_specs: dict[int, list[dict[str, Any]]] = {}
+                for spec in feed_specs:
+                    grouped_specs.setdefault(int(spec["seq_index"]), []).append(spec)
+                for seq_index in sorted(grouped_specs):
+                    seq_specs = grouped_specs[seq_index]
+                    if max_group_size <= 0:
+                        run_session_decode_group(seq_specs)
+                        continue
+                    for chunk_start in range(0, len(seq_specs), max_group_size):
+                        run_session_decode_group(seq_specs[chunk_start : chunk_start + max_group_size])
+
+            def run_session_decode_group(feed_specs: list[dict[str, Any]]) -> None:
+                forward_batch_size = len(feed_specs)
+                input_ids = torch.full((forward_batch_size, 1), pad_token_id, dtype=torch.long, device=device)
+                position_ids = torch.zeros((forward_batch_size, 1), dtype=torch.long, device=device)
+                cache_seq_indices = torch.zeros((forward_batch_size, 1), dtype=torch.long, device=device)
+                row_indices = torch.empty((forward_batch_size,), dtype=torch.long, device=device)
+                attention_mask = torch.zeros((forward_batch_size, 1, 1, self.max_len), dtype=dtype, device=device)
+                for local_index, spec in enumerate(feed_specs):
+                    row_index = int(spec["row_index"])
+                    seq_index = int(spec["seq_index"])
+                    if seq_index >= int(self.max_len):
+                        raise Qwen3GraphBackendUnavailable("qwen3_graph linear batch session exceeded cache max")
+                    row_indices[local_index] = row_index
+                    input_ids[local_index, 0] = int(spec["token_id"])
+                    position_ids[local_index, 0] = seq_index
+                    cache_seq_indices[local_index, 0] = seq_index
+                    attention_mask[local_index, 0, 0, : seq_index + 1] = 1
+                start_ns = perf_counter_ns()
+                logits = self.batch_engine.forward_rows(
+                    input_ids=input_ids,
+                    position_ids=position_ids,
+                    row_indices=row_indices,
+                    cache_seq_indices=cache_seq_indices,
+                    attention_mask=attention_mask,
+                )
+                end_ns = perf_counter_ns()
+                decode_group_sizes.append(int(forward_batch_size))
+                decode_group_seq_indices.append(int(feed_specs[0]["seq_index"]))
+                decode_group_durations_ms.append(_duration_ms(start_ns, end_ns))
+                step_forward_id = f"{shared_forward_id}:{start_ns}:{len(feed_specs)}"
+                for local_index, spec in enumerate(feed_specs):
+                    state = states[int(spec["state_index"])]
+                    row_index = int(spec["row_index"])
+                    token_id = int(spec["token_id"])
+                    state["next_logits"] = logits[local_index, 0].detach().clone()
+                    state["committed_tokens"].append(token_id)
+                    state["forward_events"].append(
+                        {
+                            "kind": str(spec["kind"]),
+                            "greedy_forward_kind": str(spec["greedy_forward_kind"]),
+                            "target_session_cache_key": state["cache_key"],
+                            "target_session_row_index": row_index,
+                            "prefix_len": int(spec["seq_index"]),
+                            "token_id": token_id,
+                            "start_ns": start_ns,
+                            "end_ns": end_ns,
+                            "duration_ms": _duration_ms(start_ns, end_ns),
+                            "shared_forward_id": step_forward_id,
+                            "active_batch_size": len(feed_specs),
+                            "graph_batch_size": forward_batch_size,
+                            "compact_batch_index": local_index,
+                            "length_group_seq_index": int(spec["seq_index"]),
+                            "linear_session_verify": True,
+                            "linear_batch_session_verify": True,
+                            "linear_batch_session_max_group_size": int(max_group_size),
+                            "linear_batch_session_max_group_size_source": max_group_size_source,
+                            "linear_batch_session_decode_group_size": int(forward_batch_size),
+                            "linear_batch_session_decode_group_seq_index": int(feed_specs[0]["seq_index"]),
+                            "graph_greedy_draft": False,
+                            "explicit_kv_cache": True,
+                            "cuda_graph": False,
+                        }
+                    )
+
+            empty_bonus_specs: list[dict[str, Any]] = []
+            for state_index, state in enumerate(states):
+                if state["draft_tokens"]:
+                    continue
+                if state["request"].allow_bonus:
+                    bonus_token = int(torch.argmax(state["next_logits"].detach().float()).item())
+                    state["bonus_token"] = bonus_token
+                    empty_bonus_specs.append(
+                        {
+                            "state_index": state_index,
+                            "row_index": state["row_index"],
+                            "seq_index": len(state["committed_tokens"]),
+                            "token_id": bonus_token,
+                            "kind": "linear_target_batch_session_bonus_commit",
+                            "greedy_forward_kind": "qwen3_graph_linear_target_batch_session_commit",
+                        }
+                    )
+                else:
+                    state["finished"] = True
+            run_session_decode(empty_bonus_specs)
+            for spec in empty_bonus_specs:
+                states[int(spec["state_index"])]["finished"] = True
+
+            max_draft_len = max(len(state["draft_tokens"]) for state in states)
+            for step_index in range(max_draft_len):
+                feed_specs = []
+                for state_index, state in enumerate(states):
+                    if state["finished"] or step_index >= len(state["draft_tokens"]):
+                        continue
+                    target_token = int(torch.argmax(state["next_logits"].detach().float()).item())
+                    draft_token = int(state["draft_tokens"][step_index])
+                    state["draft_target_tokens"].append(target_token)
+                    if target_token != draft_token:
+                        state["mismatch_at"] = int(step_index)
+                        feed_specs.append(
+                            {
+                                "state_index": state_index,
+                                "row_index": state["row_index"],
+                                "seq_index": len(state["committed_tokens"]),
+                                "token_id": target_token,
+                                "kind": "linear_target_batch_session_mismatch_commit",
+                                "greedy_forward_kind": "qwen3_graph_linear_target_batch_session_commit",
+                                "finish_after": True,
+                            }
+                        )
+                        continue
+                    state["accepted_count"] += 1
+                    final_draft_token = step_index + 1 >= len(state["draft_tokens"])
+                    feed_specs.append(
+                        {
+                            "state_index": state_index,
+                            "row_index": state["row_index"],
+                            "seq_index": len(state["committed_tokens"]),
+                            "token_id": draft_token,
+                            "kind": "linear_target_batch_session_accept_decode",
+                            "greedy_forward_kind": "qwen3_graph_linear_target_batch_session_decode",
+                            "needs_bonus_after": bool(final_draft_token and state["request"].allow_bonus),
+                            "finish_after": bool(final_draft_token and not state["request"].allow_bonus),
+                        }
+                    )
+                run_session_decode(feed_specs)
+                bonus_specs = []
+                for spec in feed_specs:
+                    state = states[int(spec["state_index"])]
+                    if spec.get("needs_bonus_after"):
+                        bonus_token = int(torch.argmax(state["next_logits"].detach().float()).item())
+                        state["bonus_token"] = bonus_token
+                        bonus_specs.append(
+                            {
+                                "state_index": spec["state_index"],
+                                "row_index": state["row_index"],
+                                "seq_index": len(state["committed_tokens"]),
+                                "token_id": bonus_token,
+                                "kind": "linear_target_batch_session_bonus_commit",
+                                "greedy_forward_kind": "qwen3_graph_linear_target_batch_session_commit",
+                            }
+                        )
+                    elif spec.get("finish_after"):
+                        state["finished"] = True
+                run_session_decode(bonus_specs)
+                for spec in bonus_specs:
+                    states[int(spec["state_index"])]["finished"] = True
+
+            outputs: list[LinearForwardOutput] = []
+            for state in states:
+                cache["next_use"] = int(cache.get("next_use", 0)) + 1
+                sessions[state["cache_key"]] = {
+                    "cache_key": state["cache_key"],
+                    "row_index": int(state["row_index"]),
+                    "tokens": tuple(int(token_id) for token_id in state["committed_tokens"]),
+                    "next_logits": state["next_logits"].detach().clone(),
+                    "request_id": dict(state["request"].metadata or {}).get("request_id"),
+                    "last_use": int(cache["next_use"]),
+                }
+                row_keys[int(state["row_index"])] = state["cache_key"]
+                matched_all = state["mismatch_at"] is None and int(state["accepted_count"]) == len(state["draft_tokens"])
+                forward_events = [dict(event) for event in state["forward_events"]]
+                effective_decode_group_max = max(decode_group_sizes) if decode_group_sizes else 0
+                decode_group_count = len(decode_group_sizes)
+                outputs.append(
+                    LinearForwardOutput(
+                        draft_target_tokens=[int(token_id) for token_id in state["draft_target_tokens"]],
+                        bonus_token=int(state["bonus_token"])
+                        if matched_all and state["request"].allow_bonus and state["bonus_token"] is not None
+                        else None,
+                        metadata={
+                            "linear_forward_kind": "linear_target_batch_session_qwen3_graph",
+                            "linear_forward_batch_kind": "linear_target_batch_session_qwen3_graph",
+                            "batch_index": int(state["request_index"]),
+                            "batch_size": len(requests),
+                            "active_batch_size": len(requests),
+                            "draft_token_count": len(state["draft_tokens"]),
+                            "graph_verify_token_count": len(state["draft_target_tokens"]),
+                            "graph_output_token_count": len(state["draft_target_tokens"])
+                            + (
+                                1
+                                if matched_all
+                                and state["request"].allow_bonus
+                                and state["bonus_token"] is not None
+                                else 0
+                            ),
+                            "graph_prefill_token_count": len(state["prefix_ids"]),
+                            "graph_prefill_forwarded_token_count": int(state["prefill_forwarded_token_count"]),
+                            "graph_sequence_token_count": len(state["committed_tokens"]),
+                            "target_forward_call_count": len(forward_events),
+                            "target_session_cache_key": state["cache_key"],
+                            "target_session_cache_reused": bool(state["cache_reused"]),
+                            "target_session_cache_row_index": int(state["row_index"]),
+                            "target_session_cache_token_count": len(state["committed_tokens"]),
+                            "target_session_cache_reset_reason": state["cache_reset_reason"],
+                            "target_forward_events": forward_events,
+                            "shared_forward_id": shared_forward_id,
+                            "linear_session_verify": True,
+                            "linear_batch_session_verify": True,
+                            "linear_batch_session_max_group_size": int(max_group_size),
+                            "linear_batch_session_max_group_size_source": max_group_size_source,
+                            "linear_batch_session_decode_group_count": int(decode_group_count),
+                            "linear_batch_session_decode_group_sizes": list(decode_group_sizes),
+                            "linear_batch_session_decode_group_seq_indices": list(decode_group_seq_indices),
+                            "linear_batch_session_decode_group_durations_ms": list(decode_group_durations_ms),
+                            "linear_batch_session_effective_decode_group_max_size": int(effective_decode_group_max),
+                            "linear_batch_session_decode_group_split_count": int(
+                                max(0, decode_group_count - len({int(value) for value in decode_group_seq_indices}))
+                            ),
+                            "linear_early_mismatch_return": state["mismatch_at"] is not None,
+                            "linear_early_mismatch_at": state["mismatch_at"],
+                            "single_pass_linear_verify": False,
+                            "full_prefill_linear_verify": False,
+                            "causal_safe_prefix_batch": True,
+                            "explicit_kv_cache": True,
+                            "cuda_graph": False,
+                            "max_graph_tokens": self.max_graph_tokens,
+                            "max_graph_batch_size": self.max_graph_batch_size,
+                        },
+                    )
+                )
+            return outputs
 
     def _linear_verify_batch_tree_attention(self, requests: list[LinearForwardInput]) -> list[LinearForwardOutput]:
         """Map each linear draft to a chain tree and verify the batch in one graph step."""
@@ -1709,6 +3324,305 @@ class Qwen3GraphCausalLMRunner(CausalLMRunner):
             outputs.append(output)
         return outputs
 
+    def _linear_verify_batch_prefix_attention(self, requests: list[LinearForwardInput]) -> list[LinearForwardOutput]:
+        """Verify linear drafts with per-prefix prefill and batched decode steps."""
+        import torch
+
+        if not requests:
+            return []
+        if self.batch_engine is None:
+            return [
+                self._linear_verify_graph(request, batch_index=index, batch_size=len(requests))
+                for index, request in enumerate(requests)
+            ]
+        if len(requests) > int(self.max_graph_batch_size):
+            raise Qwen3GraphBackendUnavailable(
+                f"qwen3_graph linear batch size {len(requests)} exceeds captured batch size {self.max_graph_batch_size}"
+            )
+        for request in requests:
+            if not request.prefix_ids:
+                raise ValueError("qwen3_graph linear prefix batch requires non-empty prefixes.")
+            draft_tokens = [int(token_id) for token_id in request.draft_tokens]
+            if len(draft_tokens) > int(self.max_graph_tokens):
+                raise Qwen3GraphBackendUnavailable(
+                    f"qwen3_graph verify token count {len(draft_tokens)} exceeds captured max {self.max_graph_tokens}"
+                )
+            if len(request.prefix_ids) + len(draft_tokens) > int(self.max_len):
+                raise Qwen3GraphBackendUnavailable(
+                    f"qwen3_graph linear verify length {len(request.prefix_ids) + len(draft_tokens)} exceeds cache max {self.max_len}"
+                )
+
+        with self._graph_lock:
+            pad_token_id = _pad_token_id(self.tokenizer, self.model)
+            batch_size = len(requests)
+            dtype = self.model.dtype
+            device = self.device
+            self.batch_engine.reset()
+            prefix_last_logits: list[Any] = []
+            for row_index, request in enumerate(requests):
+                prefix_ids = [int(token_id) for token_id in request.prefix_ids]
+                prefix_len = len(prefix_ids)
+                input_ids = torch.tensor([prefix_ids], dtype=torch.long, device=device)
+                position_ids = torch.arange(prefix_len, dtype=torch.long, device=device).unsqueeze(0)
+                cache_seq_indices = torch.arange(prefix_len, dtype=torch.long, device=device)
+                attention_mask = _causal_allow_mask(
+                    torch,
+                    query_seq_indices=cache_seq_indices,
+                    max_len=self.max_len,
+                    dtype=dtype,
+                    device=device,
+                )
+                logits = self.batch_engine.prefill(
+                    input_ids=input_ids,
+                    position_ids=position_ids,
+                    batch_idx=row_index,
+                    cache_seq_indices=cache_seq_indices,
+                    attention_mask=attention_mask,
+                )
+                prefix_last_logits.append(logits[0, -1].detach())
+
+            forward_start_ns = perf_counter_ns()
+            next_logits_by_row: list[Any | None] = [logits for logits in prefix_last_logits]
+            draft_target_tokens_by_row: list[list[int]] = [[] for _ in requests]
+            bonus_tokens: list[int | None] = [None for _ in requests]
+            matched: list[bool] = [True for _ in requests]
+            finished: list[bool] = [False for _ in requests]
+            decode_step_count = 0
+            used_compact_decode_forward = False
+            decode_active_sizes: list[int] = []
+            max_draft_len = max(len(request.draft_tokens) for request in requests)
+
+            for step_index in range(max_draft_len):
+                feed_rows: list[int] = []
+                bonus_after_feed: list[int] = []
+                for row_index, request in enumerate(requests):
+                    if finished[row_index] or not matched[row_index]:
+                        continue
+                    draft_tokens = [int(token_id) for token_id in request.draft_tokens]
+                    if step_index >= len(draft_tokens):
+                        continue
+                    logits_for_row = next_logits_by_row[row_index]
+                    if logits_for_row is None:
+                        raise ValueError("qwen3_graph linear prefix batch missing logits for active row.")
+                    target_token = int(torch.argmax(logits_for_row.detach().float()).item())
+                    draft_target_tokens_by_row[row_index].append(target_token)
+                    if target_token != int(draft_tokens[step_index]):
+                        matched[row_index] = False
+                        finished[row_index] = True
+                        continue
+                    if step_index + 1 < len(draft_tokens):
+                        feed_rows.append(row_index)
+                    elif request.allow_bonus:
+                        feed_rows.append(row_index)
+                        bonus_after_feed.append(row_index)
+                    else:
+                        finished[row_index] = True
+
+                if not feed_rows:
+                    continue
+
+                decode_active_sizes.append(len(feed_rows))
+                if hasattr(self.batch_engine, "forward_rows"):
+                    used_compact_decode_forward = True
+                    active_batch_size = len(feed_rows)
+                    input_ids = torch.empty((active_batch_size, 1), dtype=torch.long, device=device)
+                    position_ids = torch.empty((active_batch_size, 1), dtype=torch.long, device=device)
+                    cache_seq_indices = torch.empty((active_batch_size, 1), dtype=torch.long, device=device)
+                    attention_mask = torch.zeros((active_batch_size, 1, 1, self.max_len), dtype=dtype, device=device)
+                    for local_index, row_index in enumerate(feed_rows):
+                        draft_token = int(requests[row_index].draft_tokens[step_index])
+                        seq_index = len(requests[row_index].prefix_ids) + step_index
+                        input_ids[local_index, 0] = draft_token
+                        position_ids[local_index, 0] = seq_index
+                        cache_seq_indices[local_index, 0] = seq_index
+                        attention_mask[local_index, 0, 0, : seq_index + 1] = 1
+                    row_indices = torch.tensor(feed_rows, dtype=torch.long, device=device)
+                    step_logits = self.batch_engine.forward_rows(
+                        input_ids=input_ids,
+                        position_ids=position_ids,
+                        row_indices=row_indices,
+                        cache_seq_indices=cache_seq_indices,
+                        attention_mask=attention_mask,
+                    )
+                    step_logits_by_row = {
+                        int(row_index): step_logits[local_index, 0].detach()
+                        for local_index, row_index in enumerate(feed_rows)
+                    }
+                else:
+                    input_ids = torch.full((batch_size, 1), pad_token_id, dtype=torch.long, device=device)
+                    position_ids = torch.full((batch_size, 1), self.max_len - 1, dtype=torch.long, device=device)
+                    cache_seq_indices = torch.full((batch_size, 1), self.max_len - 1, dtype=torch.long, device=device)
+                    attention_mask = torch.zeros((batch_size, 1, 1, self.max_len), dtype=dtype, device=device)
+                    attention_mask[:, :, :, 0] = 1
+                    for row_index in feed_rows:
+                        draft_token = int(requests[row_index].draft_tokens[step_index])
+                        seq_index = len(requests[row_index].prefix_ids) + step_index
+                        input_ids[row_index, 0] = draft_token
+                        position_ids[row_index, 0] = seq_index
+                        cache_seq_indices[row_index, 0] = seq_index
+                        attention_mask[row_index, 0, 0, : seq_index + 1] = 1
+
+                    cache_batch_indices = torch.arange(batch_size, dtype=torch.long, device=device)
+                    step_logits = self.batch_engine.forward(
+                        input_ids=input_ids,
+                        position_ids=position_ids,
+                        cache_batch_indices=cache_batch_indices,
+                        cache_seq_indices=cache_seq_indices.flatten(),
+                        attention_mask=attention_mask,
+                    )
+                    step_logits_by_row = {
+                        int(row_index): step_logits[row_index, 0].detach() for row_index in feed_rows
+                    }
+                decode_step_count += 1
+                for row_index in feed_rows:
+                    next_logits_by_row[row_index] = step_logits_by_row[int(row_index)]
+                for row_index in bonus_after_feed:
+                    logits_for_row = next_logits_by_row[row_index]
+                    if logits_for_row is None:
+                        raise ValueError("qwen3_graph linear prefix batch missing bonus logits.")
+                    bonus_tokens[row_index] = int(torch.argmax(logits_for_row.detach().float()).item())
+                    finished[row_index] = True
+
+            forward_end_ns = perf_counter_ns()
+
+        shared_forward_id = f"linear_prefix_batch_qwen3_graph:{forward_start_ns}:{len(requests)}"
+        use_cuda_graph = (
+            not used_compact_decode_forward
+            and bool(getattr(self.batch_engine, "_use_cuda_graphs", True))
+            and batch_size == int(self.max_graph_batch_size)
+        )
+        outputs: list[LinearForwardOutput] = []
+        for index, request in enumerate(requests):
+            draft_tokens = [int(token_id) for token_id in request.draft_tokens]
+            prefix_len = len(request.prefix_ids)
+            draft_target_tokens = list(draft_target_tokens_by_row[index])
+            bonus_token = bonus_tokens[index]
+            outputs.append(
+                LinearForwardOutput(
+                    draft_target_tokens=draft_target_tokens,
+                    bonus_token=bonus_token,
+                    metadata={
+                        "linear_forward_kind": "linear_prefix_batch_qwen3_graph",
+                        "linear_forward_batch_kind": "linear_prefix_batch_qwen3_graph",
+                        "batch_index": index,
+                        "batch_size": batch_size,
+                        "active_batch_size": batch_size,
+                        "draft_token_count": len(draft_tokens),
+                        "graph_verify_token_count": len(draft_target_tokens),
+                        "graph_output_token_count": len(draft_target_tokens) + (1 if bonus_token is not None else 0),
+                        "graph_prefill_token_count": prefix_len,
+                        "graph_sequence_token_count": prefix_len + len(draft_tokens),
+                        "graph_decode_step_count": decode_step_count,
+                        "target_forward_call_count": max(1, decode_step_count),
+                        "shared_forward_id": shared_forward_id,
+                        "single_pass_linear_verify": False,
+                        "step_batched_linear_verify": True,
+                        "linear_prefix_batch_compact_forward": used_compact_decode_forward,
+                        "linear_prefix_batch_decode_active_sizes": list(decode_active_sizes),
+                        "causal_safe_prefix_batch": True,
+                        "explicit_kv_cache": True,
+                        "cuda_graph": use_cuda_graph,
+                        "max_graph_tokens": self.max_graph_tokens,
+                        "max_graph_batch_size": self.max_graph_batch_size,
+                    },
+                )
+            )
+        return outputs
+
+    def _linear_verify_batch_grouped_by_draft_length(
+        self,
+        requests: list[LinearForwardInput],
+    ) -> list[LinearForwardOutput]:
+        """Batch linear verify by draft length to keep graph positions exact."""
+        if _env_flag("SPECPLATFORM_QWEN3_GRAPH_LINEAR_CHAIN_TREE_BATCH", False):
+            outputs = self._linear_verify_batch_tree_attention(requests)
+            for index, output in enumerate(outputs):
+                metadata = dict(output.metadata)
+                metadata.update(
+                    {
+                        "batch_index": int(index),
+                        "batch_size": len(requests),
+                        "linear_forward_batch_grouped_by_draft_length": False,
+                        "linear_forward_batch_group_count": 1,
+                        "linear_forward_batch_group_index": 0,
+                        "linear_forward_batch_group_local_index": int(index),
+                        "linear_forward_batch_group_size": len(requests),
+                        "linear_forward_batch_original_size": len(requests),
+                        "linear_forward_batch_split_reason": "linear_chain_tree_batch_experimental",
+                    }
+                )
+                output.metadata = metadata
+            return outputs
+
+        groups: dict[int, list[tuple[int, LinearForwardInput]]] = {}
+        for index, request in enumerate(requests):
+            groups.setdefault(len(request.draft_tokens), []).append((index, request))
+        if len(groups) == 1 and next(iter(groups)) == 1:
+            return self._linear_verify_batch_tree_attention(requests)
+
+        outputs: list[LinearForwardOutput | None] = [None for _ in requests]
+        group_count = len(groups)
+        for group_index, (draft_length, entries) in enumerate(groups.items()):
+            group_requests = [request for _index, request in entries]
+            if (
+                len(group_requests) == 1
+                and _env_flag("SPECPLATFORM_QWEN3_GRAPH_LINEAR_SINGLE_REQUEST_BATCH_PATH", False)
+                and int(draft_length) > 0
+            ):
+                if int(draft_length) == 1:
+                    group_outputs = self._linear_verify_batch_tree_attention(group_requests)
+                else:
+                    group_outputs = self._linear_verify_batch_prefix_attention(group_requests)
+            elif len(group_requests) == 1:
+                group_outputs = []
+                for original_index, group_request in entries:
+                    group_outputs.append(
+                        self._linear_verify_graph(
+                            group_request,
+                            batch_index=int(original_index),
+                            batch_size=len(requests),
+                        )
+                    )
+            elif int(draft_length) == 0:
+                group_outputs = []
+                for original_index, group_request in entries:
+                    group_outputs.append(
+                        self._linear_verify_graph(
+                            group_request,
+                            batch_index=int(original_index),
+                            batch_size=len(requests),
+                        )
+                    )
+            elif int(draft_length) == 1:
+                group_outputs = self._linear_verify_batch_tree_attention(group_requests)
+            else:
+                group_outputs = self._linear_verify_batch_tree_attention(group_requests)
+            for local_index, ((original_index, _request), output) in enumerate(zip(entries, group_outputs)):
+                metadata = dict(output.metadata)
+                metadata.update(
+                    {
+                        "batch_index": int(original_index),
+                        "batch_size": len(requests),
+                        "linear_forward_batch_grouped_by_draft_length": True,
+                        "linear_forward_batch_group_count": group_count,
+                        "linear_forward_batch_group_index": int(group_index),
+                        "linear_forward_batch_group_local_index": int(local_index),
+                        "linear_forward_batch_group_size": len(entries),
+                        "linear_forward_batch_group_draft_length": int(draft_length),
+                        "linear_forward_batch_original_size": len(requests),
+                        "linear_forward_batch_split_reason": (
+                            "mixed_draft_length"
+                            if int(draft_length) == 1
+                            else "multi_token_linear_tree_batch"
+                        ),
+                    }
+                )
+                output.metadata = metadata
+                outputs[int(original_index)] = output
+        if any(output is None for output in outputs):
+            raise ValueError("qwen3_graph grouped linear verify did not produce all outputs.")
+        return [output for output in outputs if output is not None]
+
     def _greedy_next_token_graph(self, prefix_ids: list[int]) -> int:
         import torch
 
@@ -1719,9 +3633,10 @@ class Qwen3GraphCausalLMRunner(CausalLMRunner):
         import torch
 
         pad_token_id = _pad_token_id(self.tokenizer, self.model)
-        max_batch = int(self.max_graph_batch_size)
-        max_nodes = int(self.max_graph_tokens)
-        batch_size = len(requests)
+        request_count = len(requests)
+        use_cuda_graph = bool(getattr(self.batch_engine, "_use_cuda_graphs", True))
+        graph_batch_size = int(self.max_graph_batch_size) if use_cuda_graph else request_count
+        active_nodes = max(1, max(len(request.nodes) for request in requests))
         dtype = self.model.dtype
         device = self.device
 
@@ -1749,10 +3664,19 @@ class Qwen3GraphCausalLMRunner(CausalLMRunner):
             )
             prefix_last_logits.append(logits[0, -1].detach())
 
-        input_ids = torch.full((max_batch, max_nodes), pad_token_id, dtype=torch.long, device=device)
-        position_ids = torch.full((max_batch, max_nodes), self.max_len - 1, dtype=torch.long, device=device)
-        cache_seq_indices = torch.full((max_batch, max_nodes), self.max_len - 1, dtype=torch.long, device=device)
-        attention_mask = torch.zeros((max_batch, 1, max_nodes, self.max_len), dtype=dtype, device=device)
+        input_ids = torch.full((graph_batch_size, active_nodes), pad_token_id, dtype=torch.long, device=device)
+        position_ids = torch.full((graph_batch_size, active_nodes), self.max_len - 1, dtype=torch.long, device=device)
+        cache_seq_indices = torch.full((graph_batch_size, active_nodes), self.max_len - 1, dtype=torch.long, device=device)
+        _fill_unique_cache_seq_padding(
+            torch,
+            cache_seq_indices,
+            max_len=int(self.max_len),
+            prefix_lens=[
+                *[len(request.prefix_ids) for request in requests],
+                *[0 for _ in range(max(0, graph_batch_size - request_count))],
+            ],
+        )
+        attention_mask = torch.zeros((graph_batch_size, 1, active_nodes, self.max_len), dtype=dtype, device=device)
         attention_mask[:, :, :, 0] = 1
 
         for row_index, request in enumerate(requests):
@@ -1770,7 +3694,7 @@ class Qwen3GraphCausalLMRunner(CausalLMRunner):
                     nodes=request.nodes,
                 )
 
-        cache_batch_indices = torch.arange(max_batch, dtype=torch.long, device=device).repeat_interleave(max_nodes)
+        cache_batch_indices = torch.arange(graph_batch_size, dtype=torch.long, device=device).repeat_interleave(active_nodes)
         graph_logits = self.batch_engine.forward(
             input_ids=input_ids,
             position_ids=position_ids,
@@ -1804,17 +3728,837 @@ class Qwen3GraphCausalLMRunner(CausalLMRunner):
                         "tree_forward_kind": "tree_attention_qwen3_graph",
                         "tree_forward_batch_kind": "tree_attention_batch_qwen3_graph",
                         "batch_index": row_index,
-                        "batch_size": batch_size,
-                        "active_batch_size": batch_size,
+                        "batch_size": request_count,
+                        "active_batch_size": graph_batch_size,
+                        "graph_batch_size": graph_batch_size,
                         "node_count": len(request.nodes),
                         "choice_count": len(parent_ids),
-                        "padded_token_count": max_nodes,
+                        "padded_token_count": active_nodes,
                         "graph_prefill_token_count": len(request.prefix_ids),
                         "graph_verify_token_count": len(request.nodes),
                         "target_forward_call_count": 1,
                         "single_pass_tree_verify": True,
                         "explicit_kv_cache": True,
-                        "cuda_graph": True,
+                        "cuda_graph": use_cuda_graph,
+                        "max_graph_tokens": self.max_graph_tokens,
+                        "max_graph_batch_size": self.max_graph_batch_size,
+                    },
+                )
+            )
+        return outputs
+
+    def _tree_forward_batch_graph_full_prefill(
+        self, requests: list[TreeForwardInput]
+    ) -> list[TreeForwardOutput]:
+        """Run full-prefix tree verification for a request batch in one compact forward."""
+        import torch
+
+        if self.batch_engine is None:
+            return [
+                self._tree_forward_graph_full_prefill(
+                    request,
+                    batch_index=index,
+                    batch_size=len(requests),
+                )
+                for index, request in enumerate(requests)
+            ]
+
+        self._clear_greedy_draft_cache()
+        batch_size = len(requests)
+        pad_token_id = _pad_token_id(self.tokenizer, self.model)
+        dtype = self.model.dtype
+        device = self.device
+        packed_lengths = [len(request.prefix_ids) + len(request.nodes) for request in requests]
+        active_len = max(1, max(packed_lengths))
+        forward_max_len = active_len
+
+        if active_len > int(self.max_len):
+            raise Qwen3GraphBackendUnavailable(
+                f"qwen3_graph packed tree length {active_len} exceeds cache max {self.max_len}"
+            )
+
+        input_ids = torch.full((batch_size, active_len), pad_token_id, dtype=torch.long, device=device)
+        position_ids = torch.zeros((batch_size, active_len), dtype=torch.long, device=device)
+        cache_seq_indices = (
+            torch.arange(active_len, dtype=torch.long, device=device)
+            .unsqueeze(0)
+            .repeat(batch_size, 1)
+        )
+        attention_mask = torch.zeros((batch_size, 1, active_len, forward_max_len), dtype=dtype, device=device)
+        attention_mask[:, :, :, 0] = 1
+
+        for row_index, request in enumerate(requests):
+            prefix_ids = [int(token_id) for token_id in request.prefix_ids]
+            prefix_len = len(prefix_ids)
+            for token_index, token_id in enumerate(prefix_ids):
+                input_ids[row_index, token_index] = int(token_id)
+                position_ids[row_index, token_index] = token_index
+                attention_mask[row_index, 0, token_index, : token_index + 1] = 1
+            for node_index, node in enumerate(request.nodes):
+                packed_index = prefix_len + node_index
+                input_ids[row_index, packed_index] = int(node.token_id)
+                position_ids[row_index, packed_index] = prefix_len + int(node.depth) - 1
+                _fill_tree_node_allow_mask(
+                    attention_mask[row_index, 0, packed_index],
+                    prefix_len=prefix_len,
+                    node=node,
+                    node_index=node_index,
+                    nodes=request.nodes,
+                )
+
+        cache_batch_indices = torch.arange(batch_size, dtype=torch.long, device=device).repeat_interleave(active_len)
+        model_attention_mask = attention_mask
+        if model_attention_mask.min() == 0:
+            model_attention_mask = torch.zeros_like(model_attention_mask).masked_fill(
+                model_attention_mask.eq(0.0), float("-inf")
+            )
+        temp_cache = KVCache(
+            config=self.model.config,
+            max_n_beams=active_len,
+            max_len=forward_max_len,
+            device=device,
+            dtype=dtype,
+            batch_size=batch_size,
+        )
+        with torch.inference_mode():
+            logits, _ = self.model.forward(
+                input_ids=input_ids,
+                position_ids=position_ids,
+                cache_batch_indices=cache_batch_indices,
+                cache_seq_indices=cache_seq_indices.flatten(),
+                attention_mask=model_attention_mask,
+                past_key_values=temp_cache,
+            )
+
+        shared_forward_id = f"tree_attention_full_prefill_batch_qwen3_graph:{perf_counter_ns()}:{batch_size}"
+        outputs: list[TreeForwardOutput] = []
+        for row_index, request in enumerate(requests):
+            prefix_len = len(request.prefix_ids)
+            parent_ids = _tree_parent_ids_with_extra(request.nodes, request.metadata)
+            node_index_by_id = {int(node.node_id): index for index, node in enumerate(request.nodes)}
+            choices: list[TreeForwardChoice] = []
+            for parent_id in parent_ids:
+                logit_pos = prefix_len - 1 if parent_id is None else prefix_len + int(node_index_by_id[int(parent_id)])
+                parent_logits = logits[row_index, logit_pos].detach()
+                choices.append(
+                    TreeForwardChoice(
+                        parent_node_id=parent_id,
+                        target_token_id=int(torch.argmax(parent_logits.float()).item()),
+                        prefix_len=_tree_parent_prefix_len(prefix_len, request.nodes, parent_id),
+                    )
+                )
+            outputs.append(
+                TreeForwardOutput(
+                    choices=choices,
+                    metadata={
+                        "tree_forward_kind": "tree_attention_full_prefill_batch_qwen3_graph",
+                        "tree_forward_batch_kind": "tree_attention_full_prefill_batch_qwen3_graph",
+                        "batch_index": row_index,
+                        "batch_size": batch_size,
+                        "active_batch_size": batch_size,
+                        "graph_batch_size": batch_size,
+                        "node_count": len(request.nodes),
+                        "choice_count": len(parent_ids),
+                        "packed_token_count": packed_lengths[row_index],
+                        "padded_token_count": active_len,
+                        "full_prefill_temp_cache_max_len": forward_max_len,
+                        "graph_prefill_token_count": prefix_len,
+                        "graph_verify_token_count": len(request.nodes),
+                        "target_forward_call_count": 1,
+                        "shared_forward_id": shared_forward_id,
+                        "single_pass_tree_verify": True,
+                        "full_prefill_tree_verify": True,
+                        "batched_full_prefill_tree_verify": True,
+                        "explicit_kv_cache": True,
+                        "cuda_graph": False,
+                        "max_graph_tokens": self.max_graph_tokens,
+                        "max_graph_batch_size": self.max_graph_batch_size,
+                    },
+                )
+            )
+        return outputs
+
+    def _tree_forward_graph_full_prefill(
+        self,
+        request: TreeForwardInput,
+        *,
+        batch_index: int,
+        batch_size: int,
+    ) -> TreeForwardOutput:
+        import torch
+
+        self._clear_greedy_draft_cache()
+        self.engine.reset()
+        prefix_ids = [int(token_id) for token_id in request.prefix_ids]
+        prefix_len = len(prefix_ids)
+        packed_token_ids = [*prefix_ids, *[int(node.token_id) for node in request.nodes]]
+        total_len = len(packed_token_ids)
+        if total_len > int(self.max_len):
+            raise Qwen3GraphBackendUnavailable(
+                f"qwen3_graph packed tree length {total_len} exceeds cache max {self.max_len}"
+            )
+
+        dtype = self.model.dtype
+        device = self.device
+        input_ids = torch.tensor([packed_token_ids], dtype=torch.long, device=device)
+        position_ids = torch.tensor(
+            [
+                [
+                    *range(prefix_len),
+                    *[prefix_len + int(node.depth) - 1 for node in request.nodes],
+                ]
+            ],
+            dtype=torch.long,
+            device=device,
+        )
+        cache_seq_indices = torch.arange(total_len, dtype=torch.long, device=device)
+        attention_mask = torch.zeros((1, 1, total_len, self.max_len), dtype=dtype, device=device)
+        for query_pos in range(prefix_len):
+            attention_mask[0, 0, query_pos, : query_pos + 1] = 1
+        for node_index, node in enumerate(request.nodes):
+            _fill_tree_node_allow_mask(
+                attention_mask[0, 0, prefix_len + node_index],
+                prefix_len=prefix_len,
+                node=node,
+                node_index=node_index,
+                nodes=request.nodes,
+            )
+
+        logits = self.engine.prefill(
+            input_ids=input_ids,
+            position_ids=position_ids,
+            batch_idx=0,
+            cache_seq_indices=cache_seq_indices,
+            attention_mask=attention_mask,
+        )
+        parent_ids = _tree_parent_ids_with_extra(request.nodes, request.metadata)
+        node_index_by_id = {int(node.node_id): index for index, node in enumerate(request.nodes)}
+        choices: list[TreeForwardChoice] = []
+        for parent_id in parent_ids:
+            logit_pos = prefix_len - 1 if parent_id is None else prefix_len + int(node_index_by_id[int(parent_id)])
+            parent_logits = logits[0, logit_pos].detach()
+            choices.append(
+                TreeForwardChoice(
+                    parent_node_id=parent_id,
+                    target_token_id=int(torch.argmax(parent_logits.float()).item()),
+                    prefix_len=_tree_parent_prefix_len(prefix_len, request.nodes, parent_id),
+                )
+            )
+        return TreeForwardOutput(
+            choices=choices,
+            metadata={
+                "tree_forward_kind": "tree_attention_full_prefill_qwen3_graph",
+                "tree_forward_batch_kind": "tree_attention_full_prefill_qwen3_graph",
+                "batch_index": int(batch_index),
+                "batch_size": int(batch_size),
+                "active_batch_size": 1,
+                "graph_batch_size": 1,
+                "node_count": len(request.nodes),
+                "choice_count": len(parent_ids),
+                "packed_token_count": total_len,
+                "graph_prefill_token_count": prefix_len,
+                "graph_verify_token_count": len(request.nodes),
+                "target_forward_call_count": 1,
+                "single_pass_tree_verify": True,
+                "full_prefill_tree_verify": True,
+                "explicit_kv_cache": True,
+                "cuda_graph": False,
+                "max_graph_tokens": self.max_graph_tokens,
+                "max_graph_batch_size": self.max_graph_batch_size,
+            },
+        )
+
+    def _target_session_prefill_or_reuse(
+        self,
+        torch: Any,
+        request: TreeForwardInput,
+        prefix_ids: list[int],
+    ) -> tuple[Any, dict[str, Any]]:
+        """Return next-token logits for a tree root using a persistent target session cache."""
+        prefix_tuple = tuple(int(token_id) for token_id in prefix_ids)
+        metadata = dict(request.metadata or {})
+        cache_key = _tree_target_session_cache_key(
+            request_id=metadata.get("request_id"),
+            metadata=metadata,
+        )
+        cached = self._target_session_cache
+        if (
+            cached is not None
+            and str(cached.get("cache_key")) == cache_key
+            and tuple(int(token_id) for token_id in cached.get("tokens") or ()) == prefix_tuple
+            and cached.get("next_logits") is not None
+        ):
+            return cached["next_logits"].detach(), {
+                "target_session_cache_key": cache_key,
+                "target_session_cache_reused": True,
+                "target_session_cache_seeded": False,
+                "target_session_cache_token_count": len(prefix_tuple),
+                "target_session_prefill_forwarded_token_count": 0,
+            }
+
+        reset_reason = "empty_cache"
+        if cached is not None and str(cached.get("cache_key")) != cache_key:
+            reset_reason = "cache_key_mismatch"
+        elif cached is not None:
+            reset_reason = "prefix_tokens_not_exact"
+        self._clear_target_session_cache()
+        self.engine.reset()
+        prefix_len = len(prefix_ids)
+        input_ids = torch.tensor([prefix_ids], dtype=torch.long, device=self.device)
+        position_ids = torch.arange(prefix_len, dtype=torch.long, device=self.device).unsqueeze(0)
+        cache_seq_indices = torch.arange(prefix_len, dtype=torch.long, device=self.device)
+        attention_mask = _causal_allow_mask(
+            torch,
+            query_seq_indices=cache_seq_indices,
+            max_len=self.max_len,
+            dtype=self.model.dtype,
+            device=self.device,
+        )
+        prefix_logits = self.engine.prefill(
+            input_ids=input_ids,
+            position_ids=position_ids,
+            batch_idx=0,
+            cache_seq_indices=cache_seq_indices,
+            attention_mask=attention_mask,
+        )
+        next_logits = prefix_logits[0, -1].detach().clone()
+        self._target_session_cache = {
+            "cache_key": cache_key,
+            "tokens": prefix_tuple,
+            "next_logits": next_logits,
+            "request_id": metadata.get("request_id"),
+        }
+        return next_logits, {
+            "target_session_cache_key": cache_key,
+            "target_session_cache_reused": False,
+            "target_session_cache_seeded": True,
+            "target_session_cache_reset_reason": reset_reason,
+            "target_session_cache_token_count": len(prefix_tuple),
+            "target_session_prefill_forwarded_token_count": prefix_len,
+        }
+
+    def _tree_forward_graph_session_single_pass(self, request: TreeForwardInput) -> TreeForwardOutput:
+        import torch
+
+        self._clear_greedy_draft_cache()
+        prefix_ids = [int(token_id) for token_id in request.prefix_ids]
+        prefix_len = len(prefix_ids)
+        node_count = len(request.nodes)
+        if node_count <= 0:
+            prefix_last_logits, target_session_metadata = self._target_session_prefill_or_reuse(
+                torch,
+                request,
+                prefix_ids,
+            )
+            return TreeForwardOutput(
+                choices=[
+                    TreeForwardChoice(
+                        parent_node_id=None,
+                        target_token_id=int(torch.argmax(prefix_last_logits.detach().float()).item()),
+                        prefix_len=prefix_len,
+                    )
+                ],
+                metadata={
+                    "tree_forward_kind": "tree_attention_session_single_pass_qwen3_graph",
+                    "tree_forward_batch_kind": "tree_attention_session_single_pass_qwen3_graph",
+                    "batch_index": 0,
+                    "batch_size": 1,
+                    "active_batch_size": 1,
+                    "graph_batch_size": 1,
+                    "node_count": 0,
+                    "choice_count": 1,
+                    "graph_prefill_token_count": prefix_len,
+                    "graph_verify_token_count": 0,
+                    "target_forward_call_count": 1,
+                    "single_pass_tree_verify": True,
+                    "session_single_pass_tree_verify": True,
+                    "explicit_kv_cache": True,
+                    "cuda_graph": True,
+                    **target_session_metadata,
+                },
+            )
+        if node_count > int(self.max_graph_tokens):
+            raise Qwen3GraphBackendUnavailable(
+                f"qwen3_graph session tree node count {node_count} exceeds captured max {self.max_graph_tokens}"
+            )
+
+        dtype = self.model.dtype
+        device = self.device
+        prefix_last_logits, target_session_metadata = self._target_session_prefill_or_reuse(
+            torch,
+            request,
+            prefix_ids,
+        )
+
+        input_ids = torch.tensor(
+            [[int(node.token_id) for node in request.nodes]],
+            dtype=torch.long,
+            device=device,
+        )
+        position_ids = torch.tensor(
+            [[prefix_len + int(node.depth) - 1 for node in request.nodes]],
+            dtype=torch.long,
+            device=device,
+        )
+        cache_batch_indices = torch.zeros((node_count,), dtype=torch.long, device=device)
+        cache_seq_indices = torch.tensor(
+            [prefix_len + index for index, _node in enumerate(request.nodes)],
+            dtype=torch.long,
+            device=device,
+        )
+        attention_mask = torch.zeros((1, 1, node_count, self.max_len), dtype=dtype, device=device)
+        for node_index, node in enumerate(request.nodes):
+            _fill_tree_node_allow_mask(
+                attention_mask[0, 0, node_index],
+                prefix_len=prefix_len,
+                node=node,
+                node_index=node_index,
+                nodes=request.nodes,
+            )
+
+        graph_logits = self.engine.forward(
+            input_ids=input_ids,
+            position_ids=position_ids,
+            cache_batch_indices=cache_batch_indices,
+            cache_seq_indices=cache_seq_indices,
+            attention_mask=attention_mask,
+        )
+        metadata = dict(request.metadata or {})
+        self._target_tree_forward_cache = {
+            "cache_key": _tree_target_session_cache_key(
+                request_id=metadata.get("request_id"),
+                metadata=metadata,
+            ),
+            "prefix_tokens": tuple(prefix_ids),
+            "node_logits": {
+                int(node.node_id): graph_logits[0, index].detach().clone()
+                for index, node in enumerate(request.nodes)
+            },
+            "node_positions": {
+                int(node.node_id): int(prefix_len + index)
+                for index, node in enumerate(request.nodes)
+            },
+            "tree_forward_kind": "tree_attention_session_single_pass_qwen3_graph",
+        }
+
+        parent_ids = _tree_parent_ids_with_extra(request.nodes, request.metadata)
+        node_index_by_id = {int(node.node_id): index for index, node in enumerate(request.nodes)}
+        choices: list[TreeForwardChoice] = []
+        for parent_id in parent_ids:
+            logits = (
+                prefix_last_logits
+                if parent_id is None
+                else graph_logits[0, int(node_index_by_id[int(parent_id)])].detach()
+            )
+            choices.append(
+                TreeForwardChoice(
+                    parent_node_id=parent_id,
+                    target_token_id=int(torch.argmax(logits.detach().float()).item()),
+                    prefix_len=_tree_parent_prefix_len(prefix_len, request.nodes, parent_id),
+                )
+            )
+        path_exact_metadata: dict[str, Any] = {}
+        if _env_flag("SPECPLATFORM_QWEN3_GRAPH_SESSION_SINGLE_PASS_EXACT_PATH", True):
+            choices, path_exact_metadata = self._correct_session_single_pass_path_choices(
+                torch,
+                request,
+                choices,
+                prefix_len=prefix_len,
+            )
+        target_session_prefill_forwarded = int(
+            target_session_metadata.get("target_session_prefill_forwarded_token_count", prefix_len)
+        )
+        return TreeForwardOutput(
+            choices=choices,
+            metadata={
+                "tree_forward_kind": "tree_attention_session_single_pass_qwen3_graph",
+                "tree_forward_batch_kind": "tree_attention_session_single_pass_qwen3_graph",
+                "batch_index": 0,
+                "batch_size": 1,
+                "active_batch_size": 1,
+                "graph_batch_size": 1,
+                "node_count": len(request.nodes),
+                "choice_count": len(parent_ids),
+                "padded_token_count": node_count,
+                "graph_prefill_token_count": prefix_len,
+                "graph_prefill_forwarded_token_count": target_session_prefill_forwarded,
+                "graph_verify_token_count": len(request.nodes),
+                "target_forward_call_count": 1 + int(path_exact_metadata.get("exact_path_forward_count") or 0),
+                "single_pass_tree_verify": True,
+                "session_single_pass_tree_verify": True,
+                **path_exact_metadata,
+                "explicit_kv_cache": True,
+                "cuda_graph": True,
+                "max_graph_tokens": self.max_graph_tokens,
+                "max_graph_batch_size": self.max_graph_batch_size,
+                **target_session_metadata,
+            },
+        )
+
+    def _correct_session_single_pass_path_choices(
+        self,
+        torch: Any,
+        request: TreeForwardInput,
+        choices: list[TreeForwardChoice],
+        *,
+        prefix_len: int,
+    ) -> tuple[list[TreeForwardChoice], dict[str, Any]]:
+        """Recompute the accepted path with exact cached target decode."""
+        children_by_parent: dict[int | None, list[TreeForwardNode]] = {}
+        for node in request.nodes:
+            parent_id = None if node.parent_id is None else int(node.parent_id)
+            children_by_parent.setdefault(parent_id, []).append(node)
+        choice_by_parent = {choice.parent_node_id: choice for choice in choices}
+        corrected = dict(choice_by_parent)
+        current_parent: int | None = None
+        accepted_node_ids: list[int] = []
+        forward_events: list[dict[str, Any]] = []
+        next_logits = None
+        while current_parent in corrected:
+            choice = corrected[current_parent]
+            children = children_by_parent.get(current_parent, [])
+            matched = next(
+                (child for child in children if int(child.token_id) == int(choice.target_token_id)),
+                None,
+            )
+            if matched is None:
+                break
+            accepted_node_ids.append(int(matched.node_id))
+            seq_index = int(prefix_len) + len(accepted_node_ids) - 1
+            next_logits, cache_event = self._forward_greedy_cache_token(
+                torch,
+                token_id=int(matched.token_id),
+                seq_index=seq_index,
+                event_index=len(accepted_node_ids) - 1,
+                prefix_len=seq_index,
+            )
+            cache_event.update(
+                {
+                    "kind": "tree_session_single_pass_exact_path",
+                    "greedy_forward_kind": "qwen3_graph_session_single_pass_exact_path",
+                    "graph_greedy_draft": False,
+                    "session_single_pass_exact_path": True,
+                }
+            )
+            forward_events.append(cache_event)
+            current_parent = int(matched.node_id)
+            if current_parent not in corrected:
+                break
+            corrected[current_parent] = TreeForwardChoice(
+                parent_node_id=current_parent,
+                target_token_id=int(torch.argmax(next_logits.detach().float()).item()),
+                prefix_len=int(prefix_len) + len(accepted_node_ids),
+            )
+        if self._target_tree_forward_cache is not None:
+            self._target_tree_forward_cache.update(
+                {
+                    "exact_path_node_ids": tuple(accepted_node_ids),
+                    "exact_path_forward_count": len(forward_events),
+                    "exact_path_next_logits": None if next_logits is None else next_logits.detach().clone(),
+                    "exact_path_forward_events": forward_events,
+                }
+            )
+        corrected_choices = [corrected.get(choice.parent_node_id, choice) for choice in choices]
+        return corrected_choices, {
+            "session_single_pass_exact_path": True,
+            "exact_path_node_ids": accepted_node_ids,
+            "exact_path_forward_count": len(forward_events),
+            "exact_path_forward_total_ms": sum(float(event.get("duration_ms") or 0.0) for event in forward_events),
+        }
+
+    def _tree_forward_graph_depth_staged(self, request: TreeForwardInput) -> TreeForwardOutput:
+        import torch
+
+        self._clear_greedy_draft_cache()
+        prefix_ids = [int(token_id) for token_id in request.prefix_ids]
+        prefix_len = len(prefix_ids)
+        dtype = self.model.dtype
+        device = self.device
+
+        prefix_last_logits, target_session_metadata = self._target_session_prefill_or_reuse(
+            torch,
+            request,
+            prefix_ids,
+        )
+
+        node_index_by_id = {int(node.node_id): index for index, node in enumerate(request.nodes)}
+        node_logits: dict[int, Any] = {}
+        max_depth = max((int(node.depth) for node in request.nodes), default=0)
+        max_depth_width = max(
+            (len([node for node in request.nodes if int(node.depth) == depth]) for depth in range(1, max_depth + 1)),
+            default=0,
+        )
+        use_batch_row_verify = (
+            _env_flag("SPECPLATFORM_QWEN3_GRAPH_DEPTH_BATCH_ROW_VERIFY", False)
+            and self.batch_engine is not None
+            and max_depth_width <= int(self.max_graph_batch_size)
+        )
+        if use_batch_row_verify:
+            self.batch_engine.reset()
+        depth_forward_step_count = 0
+        node_row_by_id: dict[int, int] = {}
+        for depth in range(1, max_depth + 1):
+            depth_nodes = [node for node in request.nodes if int(node.depth) == depth]
+            if not depth_nodes:
+                continue
+            if not use_batch_row_verify:
+                for node in depth_nodes:
+                    node_index = int(node_index_by_id[int(node.node_id)])
+                    input_ids = torch.tensor([[int(node.token_id)]], dtype=torch.long, device=device)
+                    position_ids = torch.tensor(
+                        [[prefix_len + int(node.depth) - 1]],
+                        dtype=torch.long,
+                        device=device,
+                    )
+                    cache_batch_indices = torch.zeros((1,), dtype=torch.long, device=device)
+                    cache_seq_indices = torch.tensor([prefix_len + node_index], dtype=torch.long, device=device)
+                    attention_mask = torch.zeros((1, 1, 1, self.max_len), dtype=dtype, device=device)
+                    _fill_tree_node_allow_mask(
+                        attention_mask[0, 0, 0],
+                        prefix_len=prefix_len,
+                        node=node,
+                        node_index=node_index,
+                        nodes=request.nodes,
+                    )
+                    graph_logits = self.engine.forward(
+                        input_ids=input_ids,
+                        position_ids=position_ids,
+                        cache_batch_indices=cache_batch_indices,
+                        cache_seq_indices=cache_seq_indices,
+                        attention_mask=attention_mask,
+                    )
+                    depth_forward_step_count += 1
+                    node_logits[int(node.node_id)] = graph_logits[0, 0].detach().clone()
+                continue
+
+            active_width = len(depth_nodes)
+            path_len = prefix_len + depth - 1
+            if depth == 1:
+                source_cache = self.engine._past_key_values
+                source_rows = [0 for _node in depth_nodes]
+            else:
+                source_cache = self.batch_engine._past_key_values
+                source_rows = [int(node_row_by_id[int(node.parent_id)]) for node in depth_nodes]
+            for row_index, source_row in enumerate(source_rows):
+                _copy_kv_cache_prefix(
+                    source_cache,
+                    source_batch_index=int(source_row),
+                    destination_cache=self.batch_engine._past_key_values,
+                    destination_batch_index=row_index,
+                    token_count=path_len,
+                )
+            input_ids = torch.tensor(
+                [[int(node.token_id)] for node in depth_nodes],
+                dtype=torch.long,
+                device=device,
+            )
+            position_ids = torch.full(
+                (active_width, 1),
+                int(path_len),
+                dtype=torch.long,
+                device=device,
+            )
+            cache_batch_indices = torch.arange(active_width, dtype=torch.long, device=device)
+            cache_seq_indices = torch.full((active_width,), int(path_len), dtype=torch.long, device=device)
+            attention_mask = torch.zeros((active_width, 1, 1, self.max_len), dtype=dtype, device=device)
+            attention_mask[:, :, :, : path_len + 1] = 1
+            graph_logits = self.batch_engine.forward(
+                input_ids=input_ids,
+                position_ids=position_ids,
+                cache_batch_indices=cache_batch_indices,
+                cache_seq_indices=cache_seq_indices,
+                attention_mask=attention_mask,
+            )
+            depth_forward_step_count += 1
+            for row_index, node in enumerate(depth_nodes):
+                node_logits[int(node.node_id)] = graph_logits[row_index, 0].detach().clone()
+                node_row_by_id[int(node.node_id)] = row_index
+
+        parent_ids = _tree_parent_ids_with_extra(request.nodes, request.metadata)
+        choices: list[TreeForwardChoice] = []
+        for parent_id in parent_ids:
+            logits = prefix_last_logits if parent_id is None else node_logits[int(parent_id)]
+            choices.append(
+                TreeForwardChoice(
+                    parent_node_id=parent_id,
+                    target_token_id=int(torch.argmax(logits.detach().float()).item()),
+                    prefix_len=_tree_parent_prefix_len(prefix_len, request.nodes, parent_id),
+                )
+            )
+        target_session_prefill_forwarded = int(
+            target_session_metadata.get("target_session_prefill_forwarded_token_count", prefix_len)
+        )
+        return TreeForwardOutput(
+            choices=choices,
+            metadata={
+                "tree_forward_kind": "tree_attention_depth_staged_qwen3_graph_single",
+                "tree_forward_batch_kind": "tree_attention_depth_staged_qwen3_graph_single",
+                "batch_index": 0,
+                "batch_size": 1,
+                "active_batch_size": 1,
+                "graph_batch_size": 1,
+                "node_count": len(request.nodes),
+                "choice_count": len(parent_ids),
+                "padded_token_count": max_depth_width,
+                "graph_prefill_token_count": prefix_len,
+                "graph_prefill_forwarded_token_count": target_session_prefill_forwarded,
+                "graph_verify_token_count": len(request.nodes),
+                "graph_depth_forward_step_count": depth_forward_step_count,
+                "graph_depth_forwarded_node_count": len(request.nodes),
+                "target_forward_call_count": max(1, depth_forward_step_count),
+                "single_pass_tree_verify": False,
+                "depth_staged_tree_verify": True,
+                "depth_staged_node_serial": not use_batch_row_verify,
+                "depth_staged_batch_row_verify": bool(use_batch_row_verify),
+                "single_graph_engine_tree_verify": True,
+                "explicit_kv_cache": True,
+                "cuda_graph": True,
+                "max_graph_tokens": self.max_graph_tokens,
+                "max_graph_batch_size": self.max_graph_batch_size,
+                **target_session_metadata,
+            },
+        )
+
+    def _tree_forward_batch_graph_depth_staged(self, requests: list[TreeForwardInput]) -> list[TreeForwardOutput]:
+        import torch
+
+        pad_token_id = _pad_token_id(self.tokenizer, self.model)
+        request_count = len(requests)
+        use_cuda_graph = bool(getattr(self.batch_engine, "_use_cuda_graphs", True))
+        graph_batch_size = int(self.max_graph_batch_size) if use_cuda_graph else request_count
+        dtype = self.model.dtype
+        device = self.device
+
+        self.batch_engine.reset()
+        prefix_last_logits: list[Any] = []
+        node_logits_by_request: list[dict[int, Any]] = [dict() for _request in requests]
+        node_index_by_request: list[dict[int, int]] = [
+            {int(node.node_id): index for index, node in enumerate(request.nodes)}
+            for request in requests
+        ]
+
+        for row_index, request in enumerate(requests):
+            prefix_ids = [int(token_id) for token_id in request.prefix_ids]
+            prefix_len = len(prefix_ids)
+            input_ids = torch.tensor([prefix_ids], dtype=torch.long, device=device)
+            position_ids = torch.arange(prefix_len, dtype=torch.long, device=device).unsqueeze(0)
+            cache_seq_indices = torch.arange(prefix_len, dtype=torch.long, device=device)
+            attention_mask = _causal_allow_mask(
+                torch,
+                query_seq_indices=cache_seq_indices,
+                max_len=self.max_len,
+                dtype=dtype,
+                device=device,
+            )
+            logits = self.batch_engine.prefill(
+                input_ids=input_ids,
+                position_ids=position_ids,
+                batch_idx=row_index,
+                cache_seq_indices=cache_seq_indices,
+                attention_mask=attention_mask,
+            )
+            prefix_last_logits.append(logits[0, -1].detach())
+
+        max_depth = max((int(node.depth) for request in requests for node in request.nodes), default=0)
+        depth_forward_step_count = 0
+        total_forwarded_nodes = 0
+        for depth in range(1, max_depth + 1):
+            nodes_by_row = [
+                [node for node in request.nodes if int(node.depth) == depth]
+                for request in requests
+            ]
+            active_width = max((len(nodes) for nodes in nodes_by_row), default=0)
+            if active_width <= 0:
+                continue
+            input_ids = torch.full((graph_batch_size, active_width), pad_token_id, dtype=torch.long, device=device)
+            position_ids = torch.full((graph_batch_size, active_width), self.max_len - 1, dtype=torch.long, device=device)
+            cache_seq_indices = torch.full(
+                (graph_batch_size, active_width),
+                self.max_len - 1,
+                dtype=torch.long,
+                device=device,
+            )
+            _fill_unique_cache_seq_padding(
+                torch,
+                cache_seq_indices,
+                max_len=int(self.max_len),
+                prefix_lens=[
+                    *[len(request.prefix_ids) for request in requests],
+                    *[0 for _ in range(max(0, graph_batch_size - request_count))],
+                ],
+            )
+            attention_mask = torch.zeros((graph_batch_size, 1, active_width, self.max_len), dtype=dtype, device=device)
+            attention_mask[:, :, :, 0] = 1
+
+            for row_index, (request, depth_nodes) in enumerate(zip(requests, nodes_by_row)):
+                prefix_len = len(request.prefix_ids)
+                node_index_by_id = node_index_by_request[row_index]
+                for local_index, node in enumerate(depth_nodes):
+                    node_index = int(node_index_by_id[int(node.node_id)])
+                    input_ids[row_index, local_index] = int(node.token_id)
+                    position_ids[row_index, local_index] = prefix_len + int(node.depth) - 1
+                    cache_seq_indices[row_index, local_index] = prefix_len + node_index
+                    _fill_tree_node_allow_mask(
+                        attention_mask[row_index, 0, local_index],
+                        prefix_len=prefix_len,
+                        node=node,
+                        node_index=node_index,
+                        nodes=request.nodes,
+                    )
+
+            cache_batch_indices = torch.arange(graph_batch_size, dtype=torch.long, device=device).repeat_interleave(
+                active_width
+            )
+            graph_logits = self.batch_engine.forward(
+                input_ids=input_ids,
+                position_ids=position_ids,
+                cache_batch_indices=cache_batch_indices,
+                cache_seq_indices=cache_seq_indices.flatten(),
+                attention_mask=attention_mask,
+            )
+            depth_forward_step_count += 1
+            total_forwarded_nodes += sum(len(nodes) for nodes in nodes_by_row)
+            for row_index, depth_nodes in enumerate(nodes_by_row):
+                for local_index, node in enumerate(depth_nodes):
+                    node_logits_by_request[row_index][int(node.node_id)] = graph_logits[row_index, local_index].detach().clone()
+
+        outputs: list[TreeForwardOutput] = []
+        for row_index, request in enumerate(requests):
+            parent_ids = _tree_parent_ids_with_extra(request.nodes, request.metadata)
+            choices: list[TreeForwardChoice] = []
+            for parent_id in parent_ids:
+                logits = prefix_last_logits[row_index] if parent_id is None else node_logits_by_request[row_index][
+                    int(parent_id)
+                ]
+                choices.append(
+                    TreeForwardChoice(
+                        parent_node_id=parent_id,
+                        target_token_id=int(torch.argmax(logits.detach().float()).item()),
+                        prefix_len=_tree_parent_prefix_len(len(request.prefix_ids), request.nodes, parent_id),
+                    )
+                )
+            outputs.append(
+                TreeForwardOutput(
+                    choices=choices,
+                    metadata={
+                        "tree_forward_kind": "tree_attention_depth_staged_qwen3_graph",
+                        "tree_forward_batch_kind": "tree_attention_depth_staged_batch_qwen3_graph",
+                        "batch_index": row_index,
+                        "batch_size": request_count,
+                        "active_batch_size": graph_batch_size,
+                        "graph_batch_size": graph_batch_size,
+                        "node_count": len(request.nodes),
+                        "choice_count": len(parent_ids),
+                        "padded_token_count": max((len(nodes) for nodes in [[node for node in request.nodes if int(node.depth) == depth] for depth in range(1, max_depth + 1)]), default=0),
+                        "graph_prefill_token_count": len(request.prefix_ids),
+                        "graph_verify_token_count": len(request.nodes),
+                        "graph_depth_forward_step_count": depth_forward_step_count,
+                        "graph_depth_forwarded_node_count": total_forwarded_nodes,
+                        "target_forward_call_count": max(1, depth_forward_step_count),
+                        "single_pass_tree_verify": False,
+                        "depth_staged_tree_verify": True,
+                        "explicit_kv_cache": True,
+                        "cuda_graph": use_cuda_graph,
                         "max_graph_tokens": self.max_graph_tokens,
                         "max_graph_batch_size": self.max_graph_batch_size,
                     },
@@ -1830,22 +4574,22 @@ class Qwen3GraphCausalLMRunner(CausalLMRunner):
             if not prefix_ids:
                 raise ValueError("qwen3_graph verification requires a non-empty prefix.")
             draft_tokens = [int(token_id) for token_id in draft_tokens]
-            graph_tail_tokens = list(draft_tokens)
-            if len(prefix_ids) + len(graph_tail_tokens) > int(self.max_len):
+            full_tokens = [*list(prefix_ids), *draft_tokens]
+            if len(full_tokens) > int(self.max_len):
                 raise Qwen3GraphBackendUnavailable(
-                    f"qwen3_graph verify length {len(prefix_ids) + len(graph_tail_tokens)} exceeds cache max {self.max_len}"
+                    f"qwen3_graph verify length {len(full_tokens)} exceeds cache max {self.max_len}"
                 )
-            if len(graph_tail_tokens) > int(self.max_graph_tokens):
+            if len(draft_tokens) > int(self.max_graph_tokens):
                 raise Qwen3GraphBackendUnavailable(
-                    f"qwen3_graph verify token count {len(graph_tail_tokens)} exceeds captured max {self.max_graph_tokens}"
+                    f"qwen3_graph verify token count {len(draft_tokens)} exceeds captured max {self.max_graph_tokens}"
                 )
 
+            self._clear_greedy_draft_cache()
             self.engine.reset()
-            prefill_tokens = [int(token_id) for token_id in prefix_ids]
-            prefill_len = len(prefill_tokens)
-            input_ids = torch.tensor([prefill_tokens], dtype=torch.long, device=self.device)
-            position_ids = torch.arange(prefill_len, dtype=torch.long, device=self.device).unsqueeze(0)
-            cache_seq_indices = torch.arange(prefill_len, dtype=torch.long, device=self.device)
+            prefix_len = len(prefix_ids)
+            input_ids = torch.tensor([full_tokens], dtype=torch.long, device=self.device)
+            position_ids = torch.arange(len(full_tokens), dtype=torch.long, device=self.device).unsqueeze(0)
+            cache_seq_indices = torch.arange(len(full_tokens), dtype=torch.long, device=self.device)
             attention_mask = _causal_allow_mask(
                 torch,
                 query_seq_indices=cache_seq_indices,
@@ -1853,47 +4597,153 @@ class Qwen3GraphCausalLMRunner(CausalLMRunner):
                 dtype=self.model.dtype,
                 device=self.device,
             )
-            prefix_logits = self.engine.prefill(
+            logits = self.engine.prefill(
                 input_ids=input_ids,
                 position_ids=position_ids,
                 batch_idx=0,
                 cache_seq_indices=cache_seq_indices,
                 attention_mask=attention_mask,
             )
-            first_prediction_logits = prefix_logits[:, -1:, :]
-            if not graph_tail_tokens:
-                return first_prediction_logits
+            return logits[:, prefix_len - 1 :, :]
 
-            start_pos = prefill_len
-            input_ids = torch.tensor([graph_tail_tokens], dtype=torch.long, device=self.device)
-            position_ids = torch.arange(
-                start_pos,
-                start_pos + len(graph_tail_tokens),
-                dtype=torch.long,
-                device=self.device,
-            ).unsqueeze(0)
-            cache_batch_indices = torch.zeros((len(graph_tail_tokens),), dtype=torch.long, device=self.device)
-            cache_seq_indices = torch.arange(
-                start_pos,
-                start_pos + len(graph_tail_tokens),
-                dtype=torch.long,
-                device=self.device,
-            )
-            attention_mask = _causal_allow_mask(
-                torch,
-                query_seq_indices=cache_seq_indices,
-                max_len=self.max_len,
-                dtype=self.model.dtype,
-                device=self.device,
-            )
-            tail_logits = self.engine.forward(
-                input_ids=input_ids,
-                position_ids=position_ids,
-                cache_batch_indices=cache_batch_indices,
-                cache_seq_indices=cache_seq_indices,
-                attention_mask=attention_mask,
-            )
-            return torch.cat([first_prediction_logits, tail_logits], dim=1)
+    def _forward_greedy_cache_token(
+        self,
+        torch: Any,
+        *,
+        token_id: Any,
+        seq_index: int,
+        event_index: int,
+        prefix_len: int,
+    ) -> tuple[Any, dict[str, Any]]:
+        (
+            input_ids,
+            position_ids,
+            cache_batch_indices,
+            cache_seq_indices,
+            attention_mask,
+        ) = self._single_decode_tensors(
+            torch,
+            token_id=int(token_id),
+            seq_index=int(seq_index),
+        )
+        start_ns = perf_counter_ns()
+        logits = self.engine.forward(
+            input_ids=input_ids,
+            position_ids=position_ids,
+            cache_batch_indices=cache_batch_indices,
+            cache_seq_indices=cache_seq_indices,
+            attention_mask=attention_mask,
+        )
+        end_ns = perf_counter_ns()
+        return logits[0, -1], {
+            "phase": "draft.graph_greedy_cache_seed",
+            "index": int(event_index),
+            "prefix_len": int(prefix_len),
+            "start_ns": start_ns,
+            "end_ns": end_ns,
+            "duration_ms": _duration_ms(start_ns, end_ns),
+            "greedy_forward_kind": "qwen3_graph_persistent_greedy_cache_seed",
+            "graph_greedy_draft": True,
+            "cache_seed_only": True,
+            "explicit_kv_cache": True,
+            "cuda_graph": True,
+        }
+
+    def _single_decode_tensors(
+        self,
+        torch: Any,
+        *,
+        token_id: Any,
+        seq_index: int,
+    ) -> tuple[Any, Any, Any, Any, Any]:
+        """Return reusable fixed-shape tensors for one-token KV decode."""
+        dtype = self.model.dtype
+        scratch = self._single_decode_scratch
+        if (
+            scratch is None
+            or scratch.get("device") != self.device
+            or scratch.get("dtype") != dtype
+            or int(scratch.get("max_len") or 0) != int(self.max_len)
+        ):
+            scratch = {
+                "device": self.device,
+                "dtype": dtype,
+                "max_len": int(self.max_len),
+                "input_ids": torch.empty((1, 1), dtype=torch.long, device=self.device),
+                "position_ids": torch.empty((1, 1), dtype=torch.long, device=self.device),
+                "cache_batch_indices": torch.zeros((1,), dtype=torch.long, device=self.device),
+                "cache_seq_indices": torch.empty((1,), dtype=torch.long, device=self.device),
+                "attention_mask": torch.zeros((1, 1, 1, int(self.max_len)), dtype=dtype, device=self.device),
+                "mask_seq_index": -1,
+            }
+            self._single_decode_scratch = scratch
+
+        input_ids = scratch["input_ids"]
+        position_ids = scratch["position_ids"]
+        cache_batch_indices = scratch["cache_batch_indices"]
+        cache_seq_indices = scratch["cache_seq_indices"]
+        attention_mask = scratch["attention_mask"]
+        seq_index = int(seq_index)
+        if _is_torch_tensor(torch, token_id):
+            input_ids.view(-1).copy_(token_id.detach().to(device=self.device, dtype=torch.long).reshape(-1)[:1])
+        else:
+            input_ids.fill_(int(token_id))
+        position_ids.fill_(seq_index)
+        cache_seq_indices.fill_(seq_index)
+
+        previous_seq_index = int(scratch.get("mask_seq_index") or -1)
+        if previous_seq_index < 0 or seq_index < previous_seq_index:
+            attention_mask.zero_()
+            attention_mask[:, :, :, : seq_index + 1] = 1
+        elif seq_index > previous_seq_index:
+            attention_mask[:, :, :, previous_seq_index + 1 : seq_index + 1] = 1
+        scratch["mask_seq_index"] = seq_index
+        return input_ids, position_ids, cache_batch_indices, cache_seq_indices, attention_mask
+
+    def _clear_greedy_draft_cache(self) -> None:
+        self._greedy_draft_cache = None
+
+    def _clear_target_linear_session_cache(self) -> None:
+        self._target_linear_session_cache = None
+
+    def _clear_target_linear_batch_session_cache(self) -> None:
+        self._target_linear_batch_session_cache = None
+
+    def _allocate_target_linear_batch_row(
+        self,
+        torch: Any,
+        *,
+        sessions: dict[str, dict[str, Any]],
+        row_keys: dict[int, str],
+        active_keys: set[str],
+    ) -> int:
+        for row_index in range(int(self.max_graph_batch_size)):
+            if row_index not in row_keys:
+                return row_index
+        for row_index, cache_key in list(row_keys.items()):
+            if cache_key in active_keys:
+                continue
+            sessions.pop(cache_key, None)
+            row_keys.pop(int(row_index), None)
+            self._clear_target_linear_batch_row(torch, int(row_index))
+            return int(row_index)
+        raise Qwen3GraphBackendUnavailable(
+            "qwen3_graph linear batch session cache is full; increase max_graph_batch_size"
+        )
+
+    def _clear_target_linear_batch_row(self, torch: Any, row_index: int) -> None:
+        if self.batch_engine is None:
+            return
+        remove_requests = getattr(self.batch_engine, "remove_requests", None)
+        if callable(remove_requests):
+            row = torch.tensor([int(row_index)], dtype=torch.long, device=self.device)
+            remove_requests(row)
+
+    def _clear_target_session_cache(self) -> None:
+        self._target_session_cache = None
+
+    def _clear_target_tree_forward_cache(self) -> None:
+        self._target_tree_forward_cache = None
 
 
 def load_qwen3_graph_or_fallback(
@@ -2011,6 +4861,23 @@ def _resolve_torch_dtype(torch: Any, torch_dtype: str | None) -> Any | None:
     if torch_dtype == "fp32":
         return torch.float32
     raise ValueError(f"Unsupported torch_dtype: {torch_dtype}")
+
+
+def _env_flag(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return bool(default)
+    return str(raw).strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None:
+        return int(default)
+    try:
+        return int(str(raw).strip())
+    except ValueError:
+        return int(default)
 
 
 def _causal_allow_mask(
@@ -2176,6 +5043,27 @@ def _tree_parent_prefix_len(prefix_len: int, nodes: list[TreeForwardNode], paren
     return int(prefix_len) + depth
 
 
+def _fill_unique_cache_seq_padding(
+    torch: Any,
+    cache_seq_indices: Any,
+    *,
+    max_len: int,
+    prefix_lens: list[int],
+) -> None:
+    """Give fixed-shape padding slots stable, non-duplicated KV positions."""
+    rows, width = cache_seq_indices.shape
+    for row_index in range(int(rows)):
+        prefix_len = int(prefix_lens[row_index]) if row_index < len(prefix_lens) else 0
+        if prefix_len + int(width) > int(max_len):
+            continue
+        cache_seq_indices[row_index] = torch.arange(
+            prefix_len,
+            prefix_len + int(width),
+            dtype=torch.long,
+            device=cache_seq_indices.device,
+        )
+
+
 def _fill_tree_node_allow_mask(
     row: Any,
     *,
@@ -2199,6 +5087,57 @@ def _fill_tree_node_allow_mask(
     row[int(prefix_len) + int(node_index)] = 1
 
 
+def _copy_kv_cache_prefix(
+    source_cache: Any,
+    *,
+    source_batch_index: int,
+    destination_cache: Any,
+    destination_batch_index: int,
+    token_count: int,
+) -> None:
+    """Copy one committed KV path into a destination batch row."""
+    import torch
+
+    token_count = int(token_count)
+    destination_batch_index = int(destination_batch_index)
+    source_batch_index = int(source_batch_index)
+    with torch.inference_mode():
+        key_prefix = None
+        value_prefix = None
+        if token_count > 0:
+            key_prefix = source_cache.k_cache[:, source_batch_index, :, :token_count, :].clone()
+            value_prefix = source_cache.v_cache[:, source_batch_index, :, :token_count, :].clone()
+        destination_cache.k_cache[:, destination_batch_index, ...].zero_()
+        destination_cache.v_cache[:, destination_batch_index, ...].zero_()
+        if token_count <= 0:
+            return
+        destination_cache.k_cache[:, destination_batch_index, :, :token_count, :].copy_(key_prefix)
+        destination_cache.v_cache[:, destination_batch_index, :, :token_count, :].copy_(value_prefix)
+
+
+def _copy_kv_cache_positions(
+    cache: Any,
+    *,
+    batch_index: int,
+    source_positions: list[int],
+    destination_positions: list[int],
+) -> None:
+    if len(source_positions) != len(destination_positions):
+        raise ValueError("source_positions and destination_positions must have the same length.")
+    if not source_positions:
+        return
+    import torch
+
+    batch_index = int(batch_index)
+    src = torch.tensor([int(position) for position in source_positions], dtype=torch.long, device=cache.device)
+    dst = torch.tensor([int(position) for position in destination_positions], dtype=torch.long, device=cache.device)
+    with torch.inference_mode():
+        key_values = cache.k_cache[:, batch_index, :, src, :].clone()
+        value_values = cache.v_cache[:, batch_index, :, src, :].clone()
+        cache.k_cache[:, batch_index, :, dst, :].copy_(key_values)
+        cache.v_cache[:, batch_index, :, dst, :].copy_(value_values)
+
+
 def _topk_tokens(torch: Any, logits: Any, k: int) -> list[TopKToken]:
     """Return sorted log-softmax top-k tokens from a device logits row."""
     if k <= 0:
@@ -2209,6 +5148,152 @@ def _topk_tokens(torch: Any, logits: Any, k: int) -> list[TopKToken]:
         TopKToken(token_id=int(token_id), logprob=float(logprob), rank=rank)
         for rank, (token_id, logprob) in enumerate(zip(indices.detach().cpu().tolist(), values.detach().cpu().tolist()))
     ]
+
+
+def _greedy_token_from_logits(
+    torch: Any,
+    logits: Any,
+    *,
+    include_confidence: bool,
+) -> tuple[int, float | None, float | None]:
+    """Return argmax token and optional log-prob/confidence from a logits row."""
+    logits = logits.detach().float()
+    token_id = int(torch.argmax(logits).item())
+    if not include_confidence:
+        return token_id, None, None
+    logprobs = torch.log_softmax(logits, dim=-1)
+    logprob = float(logprobs[token_id].item())
+    return token_id, logprob, float(math.exp(logprob))
+
+
+def _greedy_token_tensor_from_logits(torch: Any, logits: Any) -> Any:
+    """Return the greedy token as a device scalar without synchronizing to CPU."""
+    return torch.argmax(logits.detach().float()).to(dtype=torch.long).reshape(())
+
+
+def _token_tensors_to_ints(torch: Any, token_tensors: list[Any]) -> list[int]:
+    if not token_tensors:
+        return []
+    stacked = torch.stack([token.reshape(()) for token in token_tensors], dim=0)
+    return [int(token_id) for token_id in stacked.detach().cpu().tolist()]
+
+
+def _is_torch_tensor(torch: Any, value: Any) -> bool:
+    tensor_type = getattr(torch, "Tensor", None)
+    return tensor_type is not None and isinstance(value, tensor_type)
+
+
+def _greedy_draft_cache_key(*, request_id: str | None, runner_id: str) -> str:
+    return f"{runner_id}:{'' if request_id is None else str(request_id)}"
+
+
+def _tree_target_session_cache_key(*, request_id: Any, metadata: dict[str, Any]) -> str:
+    explicit_session_id = metadata.get("target_session_id") or metadata.get("session_id")
+    if explicit_session_id is not None:
+        return str(explicit_session_id)
+    proposal_id = str(metadata.get("proposal_id") or "")
+    method_family = proposal_id.split(":", 1)[0] if proposal_id else str(metadata.get("method") or "tree")
+    run_id = str(metadata.get("target_session_run_id") or metadata.get("run_id") or "")
+    return f"{run_id}:{method_family}:{'' if request_id is None else str(request_id)}"
+
+
+def _linear_target_session_cache_key(*, request_id: Any, metadata: dict[str, Any]) -> str:
+    explicit_session_id = metadata.get("target_session_id") or metadata.get("session_id")
+    if explicit_session_id is not None:
+        return str(explicit_session_id)
+    run_id = str(metadata.get("target_session_run_id") or metadata.get("run_id") or "")
+    return f"{run_id}:linear:{'' if request_id is None else str(request_id)}"
+
+
+def _linear_verify_backend_mode(requests: list[LinearForwardInput]) -> tuple[str, str]:
+    configured: str | None = None
+    for request in requests:
+        metadata = dict(request.metadata or {})
+        raw = (
+            metadata.get("linear_verify_backend")
+            or metadata.get("target_linear_verify_backend")
+            or metadata.get("linear_forward_backend")
+        )
+        if raw is None:
+            continue
+        value = str(raw).strip().lower()
+        if not value:
+            continue
+        if configured is None:
+            configured = value
+        elif configured != value:
+            raise Qwen3GraphBackendUnavailable(
+                "qwen3_graph linear verify requires one backend mode per batch"
+            )
+    if configured is not None:
+        return configured, "metadata"
+    raw_env = os.environ.get("SPECPLATFORM_QWEN3_GRAPH_LINEAR_VERIFY_BACKEND", "")
+    env_value = str(raw_env).strip().lower()
+    if env_value:
+        return env_value, "env"
+    return "auto", "default"
+
+
+def _tree_forward_verify_mode(requests: list[TreeForwardInput]) -> tuple[str, str]:
+    configured: str | None = None
+    for request in requests:
+        metadata = dict(request.metadata or {})
+        raw = (
+            metadata.get("tree_forward_verify_mode")
+            or metadata.get("target_tree_verify_mode")
+            or metadata.get("tree_verify_mode")
+        )
+        if raw is None:
+            continue
+        value = str(raw).strip().lower()
+        if not value:
+            continue
+        if configured is None:
+            configured = value
+        elif configured != value:
+            raise Qwen3GraphBackendUnavailable(
+                "qwen3_graph tree verify requires one verify mode per batch"
+            )
+    if configured is not None:
+        return configured, "metadata"
+    raw_env = os.environ.get("SPECPLATFORM_QWEN3_GRAPH_TREE_VERIFY_MODE", "")
+    env_value = str(raw_env).strip().lower()
+    if env_value:
+        return env_value, "env"
+    return "auto", "default"
+
+
+def _linear_batch_session_max_group_size(requests: list[LinearForwardInput]) -> tuple[int, str]:
+    configured: int | None = None
+    for request in requests:
+        metadata = dict(request.metadata or {})
+        raw = metadata.get("linear_batch_session_max_group_size")
+        if raw is None:
+            raw = metadata.get("target_linear_batch_session_max_group_size")
+        if raw is None:
+            continue
+        value = int(raw)
+        if configured is None:
+            configured = value
+        elif configured != value:
+            raise Qwen3GraphBackendUnavailable(
+                "qwen3_graph linear batch session requires one max group size per batch"
+            )
+    if configured is not None:
+        return int(configured), "metadata"
+    return (
+        _env_int("SPECPLATFORM_QWEN3_GRAPH_LINEAR_BATCH_SESSION_MAX_GROUP_SIZE", 1),
+        "env",
+    )
+
+
+def _common_prefix_len(left: Any, right: Any) -> int:
+    count = 0
+    for left_token, right_token in zip(left, right):
+        if int(left_token) != int(right_token):
+            break
+        count += 1
+    return count
 
 
 def _node_by_id(nodes: list[CandidateNode], node_id: int) -> CandidateNode:

@@ -1,0 +1,122 @@
+run:
+  id: local_3090_tiny_target
+  methods:
+    - target_only
+    - specedge_pipeline
+    - sled_async
+    - dip_sd
+  output_dir: experiments/four_method_matrix/local_3090_tiny_target/latest
+
+models:
+  draft: /home/chajiahao/data/hf_models/Qwen3-0.6B
+
+target:
+  url: http://127.0.0.1:8011
+  require_graph: true
+  required_backend: qwen3_graph
+  required_replicas: 1
+  linear_verify_backend: full_prefill
+
+draft:
+  device: cuda:0
+  torch_dtype: fp16
+  backend: qwen3_graph
+  worker_count: 2
+  worker_model_paths:
+    - /home/chajiahao/data/hf_models/Qwen3-0.6B
+  worker_devices:
+    - cuda:0
+    - cuda:1
+  worker_backends:
+    - qwen3_graph
+  worker_torch_dtypes:
+    - fp16
+  worker_draft_types:
+    - both
+  disable_backend_fallback: true
+  max_graph_len: 512
+  max_graph_tokens: 8
+  max_graph_batch_size: 2
+  auto_graph_batch_size: true
+  warmup:
+    enabled: true
+    tokens: 1
+    tree_depth: 2
+    branch_width: 4
+    max_budget: 8
+    parallelism: 2
+
+data:
+  prompt: 介绍一下 speculative decoding
+  sample_prompts: data/sample_prompts_heldout.jsonl
+  sample_count: 2
+  use_sample_prompts: true
+
+generation:
+  max_new_tokens: 8
+
+tree:
+  max_depth: 2
+  branch_width: 4
+  max_budget: 8
+  max_verify_batch_items: 2
+
+pipeline:
+  min_depth: 1
+  max_depth: 2
+  proactive_depth: 2
+
+specedge:
+  official: true
+  force_root_guard: false
+  force_tree_choice_guard: false
+  proactive_force_root_guard: false
+  proactive_force_tree_choice_guard: false
+  repair_tree_path_choices: false
+  repair_tree_branch_choices: false
+  repair_tree_mismatch_choices: true
+  repair_tree_path_include_root: false
+
+dip_sd:
+  solver: offline_table
+  no_online_solver: true
+  no_online_solver_fallback: offline_heuristic
+  min_batch_count: 1
+  max_batch_count: 0
+  initial_draft_length: 2
+  max_draft_length: 2
+  min_draft_length: 1
+  alpha: 0.78
+  comm_latency_ms: 0.0
+  plan_cache_enabled: true
+  steady_state_enabled: true
+  worker_assignment_strategy: latency_first
+  prefetch_sticky_worker_enabled: true
+  use_measured_worker_latency: true
+  adaptive_draft_length_enabled: true
+  adaptive_length_target_acceptance: 0.78
+  adaptive_length_min_factor: 0.35
+  ready_aware_rebatch_enabled: true
+  ready_aware_rebatch_min_spread_ms: 2.0
+  prefetch_use_source_budget_floor: false
+  calibration_enabled: false
+
+sled:
+  strict: true
+  allow_bonus: true
+  batch_size: 2
+  max_speculation_tokens: 2
+  confidence_threshold: 0.6
+  async:
+    proactive_tokens: 4
+    skip_after_confidence_stop: false
+  static_queue:
+    enabled: true
+    pad_to_max_length: true
+
+transport:
+  mode: observe
+
+plots:
+  formats: png
+  disabled: true

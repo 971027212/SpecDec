@@ -83,6 +83,14 @@ class RoundRobinRequestScheduler(Scheduler):
             candidate_count = len(candidate_workers)
             for candidate_index, worker_id in enumerate(candidate_workers):
                 max_tokens = candidate_lengths.get(session.request_id, {}).get(worker_id, request_max_tokens)
+                metadata = {
+                    "scheduler": "round_robin_request",
+                    "draft_length_policy": type(self.draft_length_policy).__name__,
+                    "candidate_index": candidate_index,
+                    "candidate_count": candidate_count,
+                    "candidate_group_id": f"{session.request_id}:round-candidates",
+                }
+                metadata.update(_draft_job_metadata(hints, session.request_id, worker_id))
                 jobs.append(
                     DraftJob(
                         request_id=session.request_id,
@@ -92,13 +100,7 @@ class RoundRobinRequestScheduler(Scheduler):
                             max_branches=self.default_budget.max_branches,
                             timeout_ms=self.default_budget.timeout_ms,
                         ),
-                        metadata={
-                            "scheduler": "round_robin_request",
-                            "draft_length_policy": type(self.draft_length_policy).__name__,
-                            "candidate_index": candidate_index,
-                            "candidate_count": candidate_count,
-                            "candidate_group_id": f"{session.request_id}:round-candidates",
-                        },
+                        metadata=metadata,
                     )
                 )
         assert self.batch_assignment_policy is not None
@@ -167,3 +169,22 @@ def _preferred_batch_metadata(hints: PlanHints) -> list[dict[str, Any]]:
         for item in raw
         if isinstance(item, dict)
     ]
+
+
+def _draft_job_metadata(hints: PlanHints, request_id: str, worker_id: str) -> dict[str, Any]:
+    metadata = dict(getattr(hints, "metadata", {}) or {})
+    merged: dict[str, Any] = {}
+    global_metadata = metadata.get("draft_job_metadata")
+    if isinstance(global_metadata, dict):
+        merged.update(dict(global_metadata))
+    by_request = metadata.get("draft_job_metadata_by_request")
+    if isinstance(by_request, dict):
+        request_metadata = by_request.get(request_id)
+        if isinstance(request_metadata, dict):
+            merged.update(dict(request_metadata))
+    by_worker = metadata.get("draft_job_metadata_by_worker")
+    if isinstance(by_worker, dict):
+        worker_metadata = by_worker.get(worker_id)
+        if isinstance(worker_metadata, dict):
+            merged.update(dict(worker_metadata))
+    return merged

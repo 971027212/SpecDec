@@ -3,7 +3,7 @@ from __future__ import annotations
 """Draft job execution helpers shared by sync and async runtimes."""
 
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable
 
 
@@ -84,8 +84,9 @@ def execute_draft_jobs(
     def run_one(job: Any) -> DraftExecutionResult:
         session = sessions_by_id[job.request_id]
         runner = draft_runners[job.worker_id]
+        job_context = context_for_draft_job(context, job)
         start_ns = clock()
-        proposal = candidate_strategy.propose(session, runner, job.budget, context)
+        proposal = candidate_strategy.propose(session, runner, job.budget, job_context)
         end_ns = clock()
         return DraftExecutionResult(
             job=job,
@@ -101,6 +102,34 @@ def execute_draft_jobs(
     with ThreadPoolExecutor(max_workers=parallelism) as executor:
         futures = [executor.submit(run_one, job) for job in jobs]
         return [future.result() for future in futures]
+
+
+def context_for_draft_job(context: Any, job: Any) -> Any:
+    """Return a per-job context when scheduler metadata carries config overrides."""
+    metadata = dict(getattr(job, "metadata", {}) or {})
+    overrides = metadata.get("method_config_overrides")
+    if not isinstance(overrides, dict) or not overrides:
+        return context
+    method_config = dict(getattr(context, "method_config", {}) or {})
+    method_config.update(dict(overrides))
+    try:
+        return replace(context, method_config=method_config)
+    except TypeError:
+        copied = getattr(context, "__class__", None)
+        if copied is None:
+            return context
+        try:
+            return copied(
+                method_config=method_config,
+                run_config=getattr(context, "run_config", {}),
+                tokenizer=getattr(context, "tokenizer", None),
+                seed=getattr(context, "seed", None),
+                clock=getattr(context, "clock", None),
+                debug_logger=getattr(context, "debug_logger", None),
+                backend_info=getattr(context, "backend_info", {}),
+            )
+        except Exception:
+            return context
 
 
 def execute_proactive_jobs(

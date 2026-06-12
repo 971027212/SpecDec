@@ -1,5 +1,6 @@
 from typing import Callable
 import logging
+import os
 import threading
 
 import torch
@@ -35,7 +36,8 @@ class GraphEngine:
         self._mempool = torch.cuda.graphs.graph_pool_handle()
 
         self._replays: dict[int, Callable] = {}
-        self._capture_graphs(capture_only)
+        if not _forward_cuda_graph_disabled():
+            self._capture_graphs(capture_only)
 
     @torch.inference_mode()
     def forward(
@@ -47,10 +49,12 @@ class GraphEngine:
         attention_mask: torch.Tensor,
     ):
         with self._lock:
+            batch_size = input_ids.size(0)
             num_beams = input_ids.size(1)
             attention_mask = _invert_mask(attention_mask)
 
-            _replay = self._replays.get(num_beams)
+            disable_replay = _forward_cuda_graph_disabled()
+            _replay = None if disable_replay else self._replays.get(num_beams)
 
             if _replay is not None:
                 return _replay(
@@ -62,14 +66,26 @@ class GraphEngine:
                 )
             else:
                 self._logger.debug("Falling back to non-graph execution")
-                return self._model.forward(
-                    input_ids=input_ids,
-                    position_ids=position_ids,
-                    cache_batch_indices=cache_batch_indices,
-                    cache_seq_indices=cache_seq_indices,
-                    attention_mask=attention_mask,
-                    past_key_values=self._past_key_values,
-                )[0]
+                previous_seq_indices = self._past_key_values.seq_indices
+                previous_active_batch_size = self._past_key_values.active_batch_size
+                self._past_key_values.seq_indices = torch.arange(
+                    num_beams,
+                    device=self._device,
+                    dtype=torch.long,
+                ).repeat(batch_size)
+                self._past_key_values.active_batch_size = int(batch_size)
+                try:
+                    return self._model.forward(
+                        input_ids=input_ids,
+                        position_ids=position_ids,
+                        cache_batch_indices=cache_batch_indices,
+                        cache_seq_indices=cache_seq_indices,
+                        attention_mask=attention_mask,
+                        past_key_values=self._past_key_values,
+                    )[0]
+                finally:
+                    self._past_key_values.seq_indices = previous_seq_indices
+                    self._past_key_values.active_batch_size = previous_active_batch_size
 
     @torch.inference_mode()
     def prefill(
@@ -255,29 +271,97 @@ class BatchGraphEngine:
         cache_seq_indices: torch.Tensor,
         attention_mask: torch.Tensor,
     ):
-        batch_size, num_beams = input_ids.shape
-        attention_mask = _invert_mask(attention_mask)
+        with self._lock:
+            batch_size, num_beams = input_ids.shape
+            attention_mask = _invert_mask(attention_mask)
 
-        if self._use_cuda_graphs and (
-            _replay := self._replays.get(batch_size, {}).get(num_beams)
-        ):
-            return _replay(
-                input_ids=input_ids,
-                position_ids=position_ids,
-                cache_batch_indices=cache_batch_indices,
-                cache_seq_indices=cache_seq_indices,
-                attention_mask=attention_mask,
+            if self._use_cuda_graphs and (
+                _replay := self._replays.get(batch_size, {}).get(num_beams)
+            ):
+                return _replay(
+                    input_ids=input_ids,
+                    position_ids=position_ids,
+                    cache_batch_indices=cache_batch_indices,
+                    cache_seq_indices=cache_seq_indices,
+                    attention_mask=attention_mask,
+                )
+            else:
+                self._logger.debug("Falling back to non-graph execution")
+                previous_seq_indices = self._past_key_values.seq_indices
+                previous_active_batch_size = self._past_key_values.active_batch_size
+                self._past_key_values.seq_indices = torch.arange(
+                    num_beams,
+                    device=self._device,
+                    dtype=torch.long,
+                ).repeat(batch_size)
+                self._past_key_values.active_batch_size = int(batch_size)
+                try:
+                    return self._model.forward(
+                        input_ids=input_ids,
+                        position_ids=position_ids,
+                        cache_batch_indices=cache_batch_indices,
+                        cache_seq_indices=cache_seq_indices,
+                        attention_mask=attention_mask,
+                        past_key_values=self._past_key_values,
+                    )[0]
+                finally:
+                    self._past_key_values.seq_indices = previous_seq_indices
+                    self._past_key_values.active_batch_size = previous_active_batch_size
+
+    @torch.inference_mode()
+    def forward_rows(
+        self,
+        input_ids: torch.Tensor,
+        position_ids: torch.Tensor,
+        row_indices: torch.Tensor,
+        cache_seq_indices: torch.Tensor,
+        attention_mask: torch.Tensor,
+    ):
+        """Forward a compact active batch while writing into persistent cache rows."""
+        with self._lock:
+            batch_size, num_beams = input_ids.shape
+            if row_indices.numel() != batch_size:
+                raise ValueError("row_indices must have one entry per input row.")
+            attention_mask = _invert_mask(attention_mask)
+            row_indices = row_indices.to(device=self._device, dtype=torch.long)
+            cache_batch_indices = row_indices.repeat_interleave(num_beams)
+            cache_seq_indices = cache_seq_indices.reshape(-1).to(
+                device=self._device,
+                dtype=torch.long,
             )
-        else:
-            self._logger.debug("Falling back to non-graph execution")
-            return self._model.forward(
-                input_ids=input_ids,
-                position_ids=position_ids,
-                cache_batch_indices=cache_batch_indices,
-                cache_seq_indices=cache_seq_indices,
-                attention_mask=attention_mask,
-                past_key_values=self._past_key_values,
-            )[0]
+            source_batch_indices = torch.arange(
+                batch_size,
+                device=self._device,
+                dtype=torch.long,
+            ).repeat_interleave(num_beams)
+
+            self._logger.debug("Running compact non-graph batch execution")
+            previous_seq_indices = self._past_key_values.seq_indices
+            previous_active_batch_size = self._past_key_values.active_batch_size
+            previous_source_batch_indices = self._past_key_values.source_batch_indices
+            previous_return_batch_indices = self._past_key_values.return_batch_indices
+            self._past_key_values.seq_indices = torch.arange(
+                num_beams,
+                device=self._device,
+                dtype=torch.long,
+            ).repeat(batch_size)
+            self._past_key_values.active_batch_size = int(batch_size)
+            self._past_key_values.source_batch_indices = source_batch_indices
+            self._past_key_values.return_batch_indices = row_indices
+            try:
+                return self._model.forward(
+                    input_ids=input_ids,
+                    position_ids=position_ids,
+                    cache_batch_indices=cache_batch_indices,
+                    cache_seq_indices=cache_seq_indices,
+                    attention_mask=attention_mask,
+                    past_key_values=self._past_key_values,
+                )[0]
+            finally:
+                self._past_key_values.seq_indices = previous_seq_indices
+                self._past_key_values.active_batch_size = previous_active_batch_size
+                self._past_key_values.source_batch_indices = previous_source_batch_indices
+                self._past_key_values.return_batch_indices = previous_return_batch_indices
 
     def _capture_graphs(self, capture_only: bool = False):
         self._logger.debug("Capturing graph")
@@ -367,7 +451,8 @@ class BatchGraphEngine:
     def gather(
         self, batch_idx: int, src_indices: torch.Tensor, dest_indices: torch.Tensor
     ):
-        self._past_key_values.gather(batch_idx, src_indices, dest_indices)
+        with self._lock:
+            self._past_key_values.gather(batch_idx, src_indices, dest_indices)
 
     @torch.inference_mode()
     def prefill(
@@ -378,33 +463,44 @@ class BatchGraphEngine:
         cache_seq_indices: torch.Tensor,
         attention_mask: torch.Tensor,
     ):
-        attention_mask = _invert_mask(attention_mask)
+        with self._lock:
+            attention_mask = _invert_mask(attention_mask)
 
-        cache_batch_indices = torch.zeros(
-            (input_ids.size(-1),), dtype=torch.long, device=self._device
-        )
-
-        with self._past_key_values.prefill_context(input_ids.size(-1), batch_idx):
-            logits, _ = self._model.forward(
-                input_ids=input_ids,
-                position_ids=position_ids,
-                cache_batch_indices=cache_batch_indices,
-                cache_seq_indices=cache_seq_indices,
-                attention_mask=attention_mask,
-                past_key_values=self._past_key_values,
+            cache_batch_indices = torch.zeros(
+                (input_ids.size(-1),), dtype=torch.long, device=self._device
             )
-        return logits
+
+            with self._past_key_values.prefill_context(input_ids.size(-1), batch_idx):
+                logits, _ = self._model.forward(
+                    input_ids=input_ids,
+                    position_ids=position_ids,
+                    cache_batch_indices=cache_batch_indices,
+                    cache_seq_indices=cache_seq_indices,
+                    attention_mask=attention_mask,
+                    past_key_values=self._past_key_values,
+                )
+            return logits
 
     def reset(self):
-        self._past_key_values.clear()
+        with self._lock:
+            self._past_key_values.clear()
 
     def remove_requests(self, batch_indices: torch.Tensor):
-        self._past_key_values.clear(batch_indices)
+        with self._lock:
+            self._past_key_values.clear(batch_indices)
 
 
 def _invert_mask(mask: torch.Tensor) -> torch.Tensor:
     """Convert an allow mask with 1/0 entries to additive attention mask."""
     if mask.min() == 0:
-        min_dtype = torch.finfo(mask.dtype).min
-        mask = (mask.eq(0.0)).to(dtype=mask.dtype) * min_dtype
+        mask = torch.zeros_like(mask).masked_fill(mask.eq(0.0), float("-inf"))
     return mask
+
+
+def _forward_cuda_graph_disabled() -> bool:
+    return os.environ.get("SPECPLATFORM_QWEN3_GRAPH_FORWARD_CUDA_GRAPH", "").strip().lower() in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }

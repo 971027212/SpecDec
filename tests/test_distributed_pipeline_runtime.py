@@ -1,15 +1,22 @@
 """Distributed batch pipeline runtime tests."""
 
 from concurrent.futures import Future
+import time
 import unittest
 from typing import Any
 
-from specplatform.core import DraftBudget, DraftJob, PlanHints, RuntimeContext, VerificationResult
+from specplatform.core import CandidateProposal, DraftBudget, DraftJob, PlanHints, RuntimeContext, VerificationResult
 from specplatform.draft import GreedyDraftRunner
 from specplatform.methods import GreedyPrefixAcceptancePolicy, LinearCandidateStrategy, PlanningPolicy
 from specplatform.model import CausalLMRunner, ModelForwardInput, ModelForwardOutput
 from specplatform.runtime import DistributedBatchPipelineRuntimeEngine, GenerationSession
-from specplatform.runtime.distributed_pipeline import _PrefetchedDraft, _prefetch_matches_job, _snapshot_session
+from specplatform.runtime.distributed_pipeline import (
+    _PrefetchedDraft,
+    _adapt_prefetched_draft_result,
+    _prefetch_matches_job,
+    _snapshot_session,
+)
+from specplatform.runtime.draft_execution import DraftExecutionResult
 from specplatform.schedulers import RoundRobinRequestScheduler
 from specplatform.verification import VerifierBackend
 
@@ -74,6 +81,17 @@ class RejectWithBonusVerifier(VerifierBackend):
         ]
 
 
+class SlowSecondBatchAcceptAllVerifier(AcceptAllVerifier):
+    def __init__(self) -> None:
+        self.call_count = 0
+
+    def verify_batch(self, proposals: list[Any], context: RuntimeContext | None = None) -> list[VerificationResult]:
+        self.call_count += 1
+        if self.call_count == 2:
+            time.sleep(0.02)
+        return super().verify_batch(proposals, context)
+
+
 class FixedBatchPolicy(PlanningPolicy):
     def plan(self, active_sessions: list[Any], resources: Any, history: Any, context: RuntimeContext) -> PlanHints:
         del resources, history, context
@@ -99,6 +117,22 @@ class ShrinkingDraftLengthPolicy(PlanningPolicy):
         del resources, history, context
         request_ids = [str(session.request_id) for session in active_sessions]
         length = 3 if self.round_index == 0 else 1
+        self.round_index += 1
+        return PlanHints(
+            draft_lengths={request_id: length for request_id in request_ids},
+            worker_preferences={request_id: "w0" for request_id in request_ids},
+            preferred_batches=[request_ids],
+        )
+
+
+class GrowingDraftLengthPolicy(PlanningPolicy):
+    def __init__(self) -> None:
+        self.round_index = 0
+
+    def plan(self, active_sessions: list[Any], resources: Any, history: Any, context: RuntimeContext) -> PlanHints:
+        del resources, history, context
+        request_ids = [str(session.request_id) for session in active_sessions]
+        length = 1 if self.round_index == 0 else 3
         self.round_index += 1
         return PlanHints(
             draft_lengths={request_id: length for request_id in request_ids},
@@ -223,6 +257,56 @@ class DistributedBatchPipelineRuntimeTest(unittest.TestCase):
             {"r0": [1, 1], "r1": [1, 1], "r2": [1, 1]},
         )
 
+    def test_dip_sd_stage_prefetch_starts_before_later_stage_verify_finishes(self) -> None:
+        runner = GreedyDraftRunner(TinyRunner(), runner_id="w0")
+        sessions = [
+            GenerationSession(request_id=f"r{index}", prompt_ids=[0], max_new_tokens=2, max_len=16)
+            for index in range(4)
+        ]
+        engine = DistributedBatchPipelineRuntimeEngine(
+            candidate_strategy=LinearCandidateStrategy(proposal_prefix="pipe"),
+            acceptance_policy=GreedyPrefixAcceptancePolicy(),
+            scheduler=RoundRobinRequestScheduler(default_budget=DraftBudget(max_tokens=1)),
+            verifier=SlowSecondBatchAcceptAllVerifier(),
+            planning_policy=FixedBatchPolicy(),
+        )
+
+        result = engine.run(
+            run_id="pipe-stage-prefetch-test",
+            sessions=sessions,
+            draft_runners={"w0": runner},
+            context=RuntimeContext(
+                run_config={"method": "dip_sd"},
+                method_config={
+                    "dip_sd_steady_state_enabled": True,
+                    "dip_sd_prefetch_adaptive_length_enabled": False,
+                    "dip_sd_prefetch_allow_short_reuse": False,
+                },
+            ),
+        )
+
+        verify_batch1 = next(
+            event
+            for event in result.events.events
+            if event.phase == "verify.batch_total" and event.batch_id == "batch1" and event.round == 0
+        )
+        prefetched_first_batch = [
+            event
+            for event in result.events.events
+            if event.phase == "draft.generate"
+            and event.request_id in {"r0", "r1"}
+            and dict(event.metadata or {}).get("steady_state_prefetch")
+            and dict(event.metadata or {}).get("prefetch_source_stage") == 0
+        ]
+        self.assertTrue(prefetched_first_batch)
+        self.assertTrue(
+            any(int(event.start_ns or 0) < int(verify_batch1.end_ns or 0) for event in prefetched_first_batch)
+        )
+        self.assertEqual(
+            {item.request_id: item.output_token_ids for item in result.request_results},
+            {"r0": [1, 1], "r1": [1, 1], "r2": [1, 1], "r3": [1, 1]},
+        )
+
     def test_runtime_passes_acceptance_history_to_next_planning_round(self) -> None:
         runner = GreedyDraftRunner(TinyRunner(), runner_id="w0")
         sessions = [
@@ -317,6 +401,16 @@ class DistributedBatchPipelineRuntimeTest(unittest.TestCase):
             source_batch_id=None,
         )
         self.assertTrue(_prefetch_matches_job(longer_prefetch_job, shorter_job, session))
+        longer_job = DraftJob(request_id="r0", worker_id="w0", budget=DraftBudget(max_tokens=3))
+        self.assertTrue(_prefetch_matches_job(prefetch, longer_job, session))
+        self.assertFalse(
+            _prefetch_matches_job(
+                prefetch,
+                longer_job,
+                session,
+                context=RuntimeContext(method_config={"dip_sd_prefetch_allow_short_reuse": False}),
+            )
+        )
 
         session.append_tokens([2])
 
@@ -358,6 +452,46 @@ class DistributedBatchPipelineRuntimeTest(unittest.TestCase):
         self.assertTrue(dict(reused_drafts[0].metadata or {}).get("prefetch_truncated"))
         self.assertEqual(dict(reused_drafts[0].metadata or {}).get("prefetch_original_draft_length"), 2)
         self.assertEqual(dict(reused_drafts[0].metadata or {}).get("prefetch_reused_budget_tokens"), 1)
+
+    def test_runtime_reuses_shorter_prefetch_for_longer_next_round_job(self) -> None:
+        runner = GreedyDraftRunner(TinyRunner(), runner_id="w0")
+        sessions = [
+            GenerationSession(request_id="r0", prompt_ids=[0], max_new_tokens=3, max_len=16)
+        ]
+        engine = DistributedBatchPipelineRuntimeEngine(
+            candidate_strategy=LinearCandidateStrategy(proposal_prefix="pipe"),
+            acceptance_policy=GreedyPrefixAcceptancePolicy(),
+            scheduler=RoundRobinRequestScheduler(default_budget=DraftBudget(max_tokens=1)),
+            verifier=AcceptAllVerifier(),
+            planning_policy=GrowingDraftLengthPolicy(),
+        )
+
+        result = engine.run(
+            run_id="pipe-prefetch-short-reuse-test",
+            sessions=sessions,
+            draft_runners={"w0": runner},
+            context=RuntimeContext(
+                run_config={"method": "dip_sd"},
+                method_config={
+                    "dip_sd_steady_state_enabled": True,
+                    "dip_sd_prefetch_adaptive_length_enabled": False,
+                },
+            ),
+        )
+
+        reused_drafts = [
+            event
+            for event in result.events.events
+            if event.phase == "draft.generate"
+            and event.round == 1
+            and dict(event.metadata or {}).get("steady_state_prefetch")
+        ]
+        self.assertTrue(reused_drafts)
+        metadata = dict(reused_drafts[0].metadata or {})
+        self.assertTrue(metadata.get("prefetch_short_reuse"))
+        self.assertEqual(metadata.get("prefetch_original_draft_length"), 1)
+        self.assertEqual(metadata.get("prefetch_requested_budget_tokens"), 2)
+        self.assertEqual(metadata.get("prefetch_reused_budget_tokens"), 1)
 
     def test_runtime_adapts_prefetch_length_to_observed_output(self) -> None:
         runner = GreedyDraftRunner(TinyRunner(), runner_id="w0")
@@ -438,6 +572,44 @@ class DistributedBatchPipelineRuntimeTest(unittest.TestCase):
         self.assertEqual(first_submit["source_budget_max_tokens"], 3)
         self.assertEqual(first_submit["max_tokens"], 2)
         self.assertTrue(first_submit["prefetch_use_source_budget_floor"])
+
+    def test_adapted_prefetch_uses_current_linear_verify_backend(self) -> None:
+        session = GenerationSession(request_id="r0", prompt_ids=[0], max_new_tokens=3, max_len=16)
+        source_job = DraftJob(request_id="r0", worker_id="w0", budget=DraftBudget(max_tokens=3))
+        proposal = CandidateProposal(
+            proposal_id="prefetch:r0",
+            request_id="r0",
+            worker_id="w0",
+            shape="linear",
+            tokens=[1, 2, 3],
+            draft_length=3,
+            metadata={
+                "linear_verify_backend": "session_block",
+                "max_tokens": 3,
+                "draft_budget": {"max_tokens": 3, "max_branches": 1, "timeout_ms": None},
+            },
+        )
+        draft_result = DraftExecutionResult(
+            job=source_job,
+            session=session,
+            proposal=proposal,
+            start_ns=0,
+            end_ns=1,
+            parallelism=1,
+        )
+
+        adapted = _adapt_prefetched_draft_result(
+            draft_result,
+            DraftJob(request_id="r0", worker_id="w0", budget=DraftBudget(max_tokens=2)),
+            session,
+            context=RuntimeContext(
+                run_config={"target_linear_verify_backend": "full_prefill"},
+                method_config={"target_linear_verify_backend": "session_block"},
+            ),
+        )
+
+        self.assertEqual(adapted.proposal.tokens, [1, 2])
+        self.assertEqual(adapted.proposal.metadata["linear_verify_backend"], "full_prefill")
 
 
 if __name__ == "__main__":

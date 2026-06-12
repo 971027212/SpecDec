@@ -70,6 +70,7 @@ class DiPSDPlanningPolicy(PlanningPolicy):
             worker_metadata,
             speed_aware=speed_aware_assignment,
             default_ms_per_token=self.default_draft_beta,
+            strategy=str(context.method_config.get("dip_sd_worker_assignment_strategy", "latency_first")),
         )
         worker_preferences = _assign_user_devices(
             active_sessions,
@@ -117,6 +118,23 @@ class DiPSDPlanningPolicy(PlanningPolicy):
             worker_ids,
             context,
         )
+        prefer_offline_plan_table = _config_bool(
+            context.method_config.get("dip_sd_offline_plan_table_prefer", False)
+        )
+        if offline_entry is not None and (no_online_solver or prefer_offline_plan_table):
+            return _offline_plan_hints(
+                active_sessions=active_sessions,
+                users=users,
+                worker_preferences=worker_preferences,
+                worker_assignment_order=worker_assignment_order,
+                model_config=model_config,
+                context=context,
+                entry=offline_entry,
+                shape_key=offline_shape_key,
+                acceptance_feedback_enabled=acceptance_feedback_enabled,
+                acceptance_feedback=acceptance_feedback,
+                speed_aware_assignment=speed_aware_assignment,
+            )
         if cache_enabled and cache_key in self._plan_cache:
             cached = _clone_hints(self._plan_cache[cache_key])
             cached.metadata["solver_cache_hit"] = True
@@ -149,20 +167,6 @@ class DiPSDPlanningPolicy(PlanningPolicy):
             if cached is not None:
                 return cached
         if no_online_solver:
-            if offline_entry is not None:
-                return _offline_plan_hints(
-                    active_sessions=active_sessions,
-                    users=users,
-                    worker_preferences=worker_preferences,
-                    worker_assignment_order=worker_assignment_order,
-                    model_config=model_config,
-                    context=context,
-                    entry=offline_entry,
-                    shape_key=offline_shape_key,
-                    acceptance_feedback_enabled=acceptance_feedback_enabled,
-                    acceptance_feedback=acceptance_feedback,
-                    speed_aware_assignment=speed_aware_assignment,
-                )
             fallback_mode = _no_online_solver_fallback_mode(context, requested_solver_mode)
             if fallback_mode == "error":
                 raise ValueError(
@@ -209,8 +213,8 @@ class DiPSDPlanningPolicy(PlanningPolicy):
             )
             or 0
         )
-        hybrid_single_batch_applied = False
-        hybrid_single_batch_reason: str | None = None
+        dip_sd_single_batch_applied = False
+        dip_sd_single_batch_reason: str | None = None
         if 1 < len(users) <= single_batch_threshold:
             single_batch = [[user.request_id for user in users]]
             single_batch_evaluation = evaluate_schedule(
@@ -222,10 +226,10 @@ class DiPSDPlanningPolicy(PlanningPolicy):
             if single_batch_evaluation.feasible:
                 effective_batches = single_batch
                 effective_evaluation = single_batch_evaluation
-                hybrid_single_batch_applied = True
-                hybrid_single_batch_reason = "small_request_batching"
+                dip_sd_single_batch_applied = True
+                dip_sd_single_batch_reason = "small_request_batching"
             else:
-                hybrid_single_batch_reason = single_batch_evaluation.reason or "single_batch_infeasible"
+                dip_sd_single_batch_reason = single_batch_evaluation.reason or "single_batch_infeasible"
         effective_batches, ready_rebatch_metadata = _maybe_ready_aware_rebatch(
             users=users,
             batches=effective_batches,
@@ -278,9 +282,9 @@ class DiPSDPlanningPolicy(PlanningPolicy):
                 "central_batch_verification": True,
                 "planned_batch_count": len(effective_batches),
                 "solver_planned_batch_count": solution.batch_count,
-                "hybrid_single_batch_threshold": single_batch_threshold,
-                "hybrid_single_batch_applied": hybrid_single_batch_applied,
-                "hybrid_single_batch_reason": hybrid_single_batch_reason,
+                "dip_sd_single_batch_threshold": single_batch_threshold,
+                "dip_sd_single_batch_applied": dip_sd_single_batch_applied,
+                "dip_sd_single_batch_reason": dip_sd_single_batch_reason,
                 "estimated_throughput_tokens_per_ms": effective_evaluation.throughput_tokens_per_ms,
                 "estimated_throughput_tokens_per_s": effective_evaluation.throughput_tokens_per_ms * 1000.0,
                 "estimated_expected_tokens": effective_evaluation.expected_tokens,
@@ -740,9 +744,9 @@ def _heuristic_no_online_plan_hints(
             "central_batch_verification": True,
             "planned_batch_count": len(preferred_batches),
             "solver_planned_batch_count": solver_planned_batch_count,
-            "hybrid_single_batch_threshold": context.method_config.get("dip_sd_single_batch_small_request_threshold"),
-            "hybrid_single_batch_applied": len(preferred_batches) == 1 and len(request_ids) > 1,
-            "hybrid_single_batch_reason": "no_online_heuristic_single_batch" if len(preferred_batches) == 1 and len(request_ids) > 1 else None,
+            "dip_sd_single_batch_threshold": context.method_config.get("dip_sd_single_batch_small_request_threshold"),
+            "dip_sd_single_batch_applied": len(preferred_batches) == 1 and len(request_ids) > 1,
+            "dip_sd_single_batch_reason": "no_online_heuristic_single_batch" if len(preferred_batches) == 1 and len(request_ids) > 1 else None,
             "estimated_throughput_tokens_per_ms": evaluation.throughput_tokens_per_ms,
             "estimated_throughput_tokens_per_s": evaluation.throughput_tokens_per_ms * 1000.0,
             "estimated_expected_tokens": evaluation.expected_tokens,
@@ -789,6 +793,12 @@ def _offline_plan_hints(
     speed_aware_assignment: bool,
 ) -> PlanHints:
     request_ids = [str(session.request_id) for session in active_sessions]
+    worker_preferences = _offline_worker_preferences(
+        entry,
+        request_ids=request_ids,
+        default_worker_preferences=worker_preferences,
+        worker_assignment_order=worker_assignment_order,
+    )
     draft_lengths = _offline_draft_lengths(entry, active_sessions, context)
     draft_lengths, adaptive_length_metadata = _maybe_adapt_draft_lengths(users, draft_lengths, context)
     preferred_batches = _offline_preferred_batches(entry, request_ids)
@@ -828,7 +838,12 @@ def _offline_plan_hints(
         "requested_solver_mode": requested_solver_mode,
         "solver_mode": "offline_table",
         "backend_name": "offline_plan_table",
-        "backend_info": {"source": source, "shape_key": shape_key},
+        "backend_info": {
+            "source": source,
+            "shape_key": shape_key,
+            "compatible_shape_key": entry.get("compatible_shape_key"),
+            "compatible_shape_match": entry.get("compatible_shape_match"),
+        },
         "paper_solver_complete": bool(entry.get("paper_solver_complete", False)),
         "backend_fallback_used": False,
         "backend_fallback_reason": None,
@@ -855,6 +870,8 @@ def _offline_plan_hints(
             "offline_plan_key": str(entry.get("key") or shape_key),
             "offline_plan_shape_key": shape_key,
             "offline_plan_source": source,
+            "offline_plan_compatible_shape_key": entry.get("compatible_shape_key"),
+            "offline_plan_compatible_shape_match": entry.get("compatible_shape_match"),
             "solver_mode": "offline_table",
             "requested_solver_mode": requested_solver_mode,
             "solver_backend_name": "offline_plan_table",
@@ -869,9 +886,16 @@ def _offline_plan_hints(
             "central_batch_verification": True,
             "planned_batch_count": len(preferred_batches),
             "solver_planned_batch_count": solver_planned_batch_count,
-            "hybrid_single_batch_threshold": context.method_config.get("dip_sd_single_batch_small_request_threshold"),
-            "hybrid_single_batch_applied": bool(entry.get("hybrid_single_batch_applied", False)),
-            "hybrid_single_batch_reason": entry.get("hybrid_single_batch_reason"),
+            "dip_sd_single_batch_threshold": context.method_config.get("dip_sd_single_batch_small_request_threshold"),
+            # Compatibility for old offline plan tables generated before this
+            # field was renamed from a prototype label to the DIP-SD label.
+            "dip_sd_single_batch_applied": bool(
+                entry.get("dip_sd_single_batch_applied", entry.get("hybrid_single_batch_applied", False))
+            ),
+            "dip_sd_single_batch_reason": entry.get(
+                "dip_sd_single_batch_reason",
+                entry.get("hybrid_single_batch_reason"),
+            ),
             "estimated_throughput_tokens_per_ms": evaluation.throughput_tokens_per_ms,
             "estimated_throughput_tokens_per_s": evaluation.throughput_tokens_per_ms * 1000.0,
             "estimated_expected_tokens": evaluation.expected_tokens,
@@ -915,7 +939,17 @@ def _offline_plan_table_entry(
     table = raw.get("entries") if isinstance(raw.get("entries"), dict) else raw
     entry = None
     if isinstance(table, dict):
-        entry = table.get(shape_key) or table.get("default")
+        require_scope = _config_bool(context.method_config.get("dip_sd_offline_plan_cell_scope_enabled", False))
+        allow_default = not require_scope or _config_bool(
+            context.method_config.get("dip_sd_offline_plan_cell_scope_allow_default", False)
+        )
+        entry = table.get(shape_key) or _compatible_offline_plan_table_entry(
+            table,
+            shape_key,
+            require_cell_scope=require_scope,
+        )
+        if entry is None and allow_default:
+            entry = table.get("default")
         if entry is None and _looks_like_offline_entry(table):
             entry = table
     if entry is None:
@@ -937,10 +971,90 @@ def _offline_plan_shape_key(active_sessions: list[Any], worker_ids: list[str], c
     )
     bucket = int(context.method_config.get("dip_sd_offline_plan_prefix_bucket", 32) or 0)
     prefix_part = _ceil_bucket(max_prefix, bucket) if bucket > 0 else max_prefix
-    return (
+    shape_key = (
         f"requests={len(active_sessions)}|workers={len(worker_ids)}|"
         f"max_new={max_new}|remaining={max_remaining}|prefix<={prefix_part}"
     )
+    if not _config_bool(context.method_config.get("dip_sd_offline_plan_cell_scope_enabled", False)):
+        return shape_key
+    cell_requests = int(
+        context.method_config.get(
+            "dip_sd_offline_plan_cell_request_count",
+            context.run_config.get("initial_request_count", len(active_sessions)),
+        )
+        or len(active_sessions)
+    )
+    cell_workers = int(
+        context.method_config.get(
+            "dip_sd_offline_plan_cell_worker_count",
+            context.run_config.get("initial_draft_worker_count", context.run_config.get("draft_worker_count", len(worker_ids))),
+        )
+        or len(worker_ids)
+    )
+    return f"cell_requests={cell_requests}|cell_workers={cell_workers}|{shape_key}"
+
+
+def _compatible_offline_plan_table_entry(
+    table: dict[str, Any],
+    shape_key: str,
+    *,
+    require_cell_scope: bool = False,
+) -> dict[str, Any] | None:
+    target = _parse_offline_plan_shape_key(shape_key)
+    if not target:
+        return None
+    compatible: list[tuple[int, str, dict[str, Any]]] = []
+    for key, value in table.items():
+        if key in {"default", "entries"} or not isinstance(value, dict):
+            continue
+        parsed = _parse_offline_plan_shape_key(str(key))
+        if not parsed:
+            continue
+        if require_cell_scope and (
+            parsed.get("cell_requests") != target.get("cell_requests")
+            or parsed.get("cell_workers") != target.get("cell_workers")
+        ):
+            continue
+        if (
+            parsed.get("requests") != target.get("requests")
+            or parsed.get("workers") != target.get("workers")
+            or parsed.get("remaining") != target.get("remaining")
+            or parsed.get("prefix") != target.get("prefix")
+        ):
+            continue
+        # The same remaining-token and prefix-bucket shape can be replayed
+        # across different max_new settings; draft lengths are clamped later
+        # against the current session remaining tokens.
+        distance = abs(int(parsed.get("max_new", 0)) - int(target.get("max_new", 0)))
+        compatible.append((distance, str(key), value))
+    if not compatible:
+        return None
+    _, matched_key, entry = min(compatible, key=lambda item: (item[0], item[1]))
+    copied = dict(entry)
+    copied.setdefault("compatible_shape_key", matched_key)
+    copied.setdefault("compatible_shape_match", "ignore_max_new")
+    return copied
+
+
+def _parse_offline_plan_shape_key(shape_key: str) -> dict[str, int] | None:
+    parts: dict[str, int] = {}
+    for raw_part in str(shape_key).split("|"):
+        if "=" not in raw_part:
+            continue
+        key, value = raw_part.split("=", 1)
+        normalized = key.strip()
+        if normalized == "prefix<":
+            normalized = "prefix"
+        if value.startswith("="):
+            value = value[1:]
+        try:
+            parts[normalized] = int(value)
+        except ValueError:
+            return None
+    required = {"requests", "workers", "max_new", "remaining", "prefix"}
+    if not required.issubset(parts):
+        return None
+    return parts
 
 
 def _offline_draft_lengths(
@@ -1005,6 +1119,66 @@ def _offline_preferred_batches(entry: dict[str, Any], request_ids: list[str]) ->
     if missing:
         raise ValueError(f"DiP-SD offline plan missing request ids: {missing}")
     return batches
+
+
+def _offline_worker_preferences(
+    entry: dict[str, Any],
+    *,
+    request_ids: list[str],
+    default_worker_preferences: dict[str, str],
+    worker_assignment_order: list[str],
+) -> dict[str, str]:
+    raw = entry.get("worker_preferences")
+    if raw is None:
+        return dict(default_worker_preferences)
+    available = {str(worker_id) for worker_id in worker_assignment_order}
+    if not available:
+        available = {str(worker_id) for worker_id in default_worker_preferences.values()}
+    preferences: dict[str, str] = {}
+    for index, request_id in enumerate(request_ids):
+        value = _offline_worker_value_for_request(
+            raw,
+            request_id,
+            index,
+            default_worker_preferences.get(request_id),
+        )
+        if value is None:
+            continue
+        worker_id = _offline_worker_id(value, worker_assignment_order)
+        if worker_id not in available:
+            raise ValueError(f"DiP-SD offline worker id is unavailable: {worker_id!r}.")
+        preferences[request_id] = worker_id
+    for request_id, worker_id in default_worker_preferences.items():
+        preferences.setdefault(str(request_id), str(worker_id))
+    return preferences
+
+
+def _offline_worker_value_for_request(raw: Any, request_id: str, index: int, default: Any) -> Any:
+    if isinstance(raw, dict):
+        if request_id in raw:
+            return raw[request_id]
+        if str(index) in raw:
+            return raw[str(index)]
+        if "default" in raw:
+            return raw["default"]
+    if isinstance(raw, list) and raw:
+        return raw[min(index, len(raw) - 1)]
+    if raw is not None and not isinstance(raw, (dict, list)):
+        return raw
+    return default
+
+
+def _offline_worker_id(value: Any, worker_assignment_order: list[str]) -> str:
+    if isinstance(value, int):
+        if value < 0 or value >= len(worker_assignment_order):
+            raise ValueError(f"DiP-SD offline worker index out of range: {value}")
+        return str(worker_assignment_order[value])
+    text = str(value)
+    if text.isdigit() and worker_assignment_order:
+        index = int(text)
+        if 0 <= index < len(worker_assignment_order):
+            return str(worker_assignment_order[index])
+    return text
 
 
 def _offline_request_id(value: Any, request_ids: list[str]) -> str:
@@ -1387,11 +1561,37 @@ def _worker_assignment_order(
     *,
     speed_aware: bool,
     default_ms_per_token: float,
+    strategy: str = "latency_first",
 ) -> list[str]:
     ordered_workers = [str(worker_id) for worker_id in worker_ids]
     if not speed_aware:
         return ordered_workers
     original_index = {worker_id: index for index, worker_id in enumerate(ordered_workers)}
+    normalized_strategy = str(strategy or "latency_first").strip().lower()
+    if normalized_strategy in {"quality_first", "quality_latency", "acceptance_first"}:
+        return sorted(
+            ordered_workers,
+            key=lambda worker_id: (
+                -_worker_quality(worker_metadata.get(worker_id, {})),
+                worker_ms_per_token(
+                    worker_metadata.get(worker_id, {}),
+                    default_ms=max(1e-6, float(default_ms_per_token)),
+                ),
+                worker_latency_ms(worker_metadata.get(worker_id, {})),
+                original_index[worker_id],
+            ),
+        )
+    if normalized_strategy in {"balanced", "latency_quality"}:
+        return sorted(
+            ordered_workers,
+            key=lambda worker_id: (
+                _quality_latency_score(
+                    worker_metadata.get(worker_id, {}),
+                    default_ms_per_token=max(1e-6, float(default_ms_per_token)),
+                ),
+                original_index[worker_id],
+            ),
+        )
     return sorted(
         ordered_workers,
         key=lambda worker_id: (
@@ -1403,6 +1603,22 @@ def _worker_assignment_order(
             original_index[worker_id],
         ),
     )
+
+
+def _worker_quality(metadata: dict[str, Any]) -> float:
+    profile = speed_profile(metadata)
+    if profile.get("quality") is not None:
+        return max(0.0, min(float(profile["quality"]), 1.0))
+    if profile.get("expected_acceptance") is not None:
+        return max(0.0, min(float(profile["expected_acceptance"]), 1.0))
+    return 0.0
+
+
+def _quality_latency_score(metadata: dict[str, Any], *, default_ms_per_token: float) -> float:
+    quality = max(1e-6, _worker_quality(metadata))
+    draft_ms = worker_ms_per_token(metadata, default_ms=default_ms_per_token)
+    latency_ms = worker_latency_ms(metadata)
+    return (draft_ms + latency_ms) / quality
 
 
 def _clone_hints(hints: PlanHints) -> PlanHints:

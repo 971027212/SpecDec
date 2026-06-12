@@ -79,8 +79,12 @@ class DistributedBatchPipelineRuntimeEngine:
         if self.timing_recorder is None:
             self.timing_recorder = recorder
         method = str(context.run_config.get("method", "distributed_batch_pipeline"))
+        run_start_ns = recorder.clock()
         request_results = {
-            session.request_id: RuntimeRequestResult(request_id=session.request_id)
+            session.request_id: RuntimeRequestResult(
+                request_id=session.request_id,
+                start_ns=run_start_ns,
+            )
             for session in sessions
         }
         stalled: set[str] = set()
@@ -117,7 +121,10 @@ class DistributedBatchPipelineRuntimeEngine:
                     shared=True,
                     metadata={"runtime_engine": "distributed_batch_pipeline"},
                 ) as planner_span:
-                    planning_history["dip_sd_prefetch_by_request"] = _prefetched_draft_history(prefetched_drafts)
+                    planning_history["dip_sd_prefetch_by_request"] = _prefetched_draft_history(
+                        prefetched_drafts,
+                        now_ns=recorder.clock(),
+                    )
                     hints = self._plan_hints(active_sessions, draft_runners, context, history=planning_history)
                     planner_span.phase = _planner_phase(hints)
                     planner_span.metadata.update(_planner_metadata(hints))
@@ -236,6 +243,11 @@ class DistributedBatchPipelineRuntimeEngine:
                             plan_id=plan_id,
                             run_id=run_id,
                             round_id=round_index,
+                        )
+                        _update_draft_runtime_history(
+                            planning_history,
+                            draft_result=draft_result,
+                            duration_ms=float(draft_span.measured_duration_ms or 0.0),
                         )
                         proposals_by_request.setdefault(draft_result.job.request_id, []).append(proposal)
                         proposals_by_id[proposal.proposal_id] = proposal
@@ -484,6 +496,8 @@ class DistributedBatchPipelineRuntimeEngine:
                             stalled.add(session.request_id)
                         request_results[session.request_id].output_token_ids = list(session.generated_ids)
                         request_results[session.request_id].stop_reason = accept_result.stop_reason
+                        if session.is_finished and request_results[session.request_id].end_ns is None:
+                            request_results[session.request_id].end_ns = append_span.end_ns
                         draft_span = draft_spans_by_proposal[proposal.proposal_id]
                         generation_span = recorder.record_completed(
                             phase="request.generation_total",
@@ -510,7 +524,11 @@ class DistributedBatchPipelineRuntimeEngine:
                         )
                         if emitted and not session.is_finished:
                             source_job = _job_for_prefetch(jobs_by_request.get(session.request_id, []), proposal)
-                            if source_job is not None:
+                            if source_job is not None and _steady_state_prefetch_plan_enabled(
+                                context,
+                                draft_worker_count=len(draft_runners),
+                                planned_batch_count=len(plan.verify_batches),
+                            ):
                                 self._submit_steady_state_prefetch(
                                     source_job,
                                     session=session,
@@ -602,14 +620,20 @@ class DistributedBatchPipelineRuntimeEngine:
             for job_index, job in enumerate(jobs):
                 prefetch = prefetched_drafts.get(str(job.request_id))
                 session = sessions_by_id.get(str(job.request_id))
-                if _prefetch_matches_job(prefetch, job, session):
+                if _prefetch_matches_job(prefetch, job, session, context=context):
                     prefetched_drafts.pop(str(job.request_id), None)
-                    futures[job_index] = _adapt_prefetched_future(prefetch.future, job, session)
+                    futures[job_index] = _adapt_prefetched_future(
+                        prefetch.future,
+                        job,
+                        session,
+                        context=context,
+                    )
                     prefetch_hit_indices.append(job_index)
                 else:
                     if prefetch is not None:
                         prefetched_drafts.pop(str(job.request_id), None)
-                        prefetch.future.result()
+                        if int(job.budget.max_tokens) > 0:
+                            prefetch.future.result()
                     pending_jobs.append(job)
                     pending_indices.append(job_index)
         else:
@@ -862,6 +886,22 @@ class DistributedBatchPipelineRuntimeEngine:
             attribution="request",
             tokens_out=1,
         )
+        _record_detail_event_specs(
+            logger,
+            recorder,
+            proposal.metadata.get("draft_cache_forward_events", []),
+            default_phase="draft.cache_forward",
+            method=method,
+            plan_id=plan_id,
+            run_id=run_id,
+            round_id=round_id,
+            request_id=session.request_id,
+            session_id=session.request_id,
+            worker_id=job.worker_id,
+            proposal_id=proposal.proposal_id,
+            attribution="request",
+            tokens_out=0,
+        )
         return proposal, draft_span
 
     def _plan_hints(
@@ -922,6 +962,42 @@ def _update_acceptance_history(
     )
 
 
+def _update_draft_runtime_history(
+    history: dict[str, Any],
+    *,
+    draft_result: DraftExecutionResult,
+    duration_ms: float,
+) -> None:
+    proposal = draft_result.proposal
+    token_count = max(0, len(getattr(proposal, "tokens", []) or []))
+    if token_count <= 0 or duration_ms <= 0.0:
+        return
+    worker_id = str(draft_result.job.worker_id)
+    all_stats = history.setdefault("dip_sd_draft_runtime_stats", {})
+    stats = all_stats.setdefault(
+        worker_id,
+        {
+            "event_count": 0,
+            "draft_token_count": 0,
+            "total_duration_ms": 0.0,
+            "by_token_count": {},
+        },
+    )
+    stats["event_count"] = int(stats.get("event_count") or 0) + 1
+    stats["draft_token_count"] = int(stats.get("draft_token_count") or 0) + token_count
+    stats["total_duration_ms"] = float(stats.get("total_duration_ms") or 0.0) + float(duration_ms)
+    by_token_count = stats.setdefault("by_token_count", {})
+    token_bucket = by_token_count.setdefault(
+        str(token_count),
+        {
+            "event_count": 0,
+            "total_duration_ms": 0.0,
+        },
+    )
+    token_bucket["event_count"] = int(token_bucket.get("event_count") or 0) + 1
+    token_bucket["total_duration_ms"] = float(token_bucket.get("total_duration_ms") or 0.0) + float(duration_ms)
+
+
 def _planner_phase(hints: PlanHints) -> str:
     metadata = dict(getattr(hints, "metadata", {}) or {})
     if metadata.get("method_family") == "dip_sd":
@@ -958,9 +1034,9 @@ def _planner_metadata(hints: PlanHints) -> dict[str, Any]:
         "estimated_verification_sum_ms",
         "estimated_max_draft_verify_ms",
         "solver_planned_batch_count",
-        "hybrid_single_batch_threshold",
-        "hybrid_single_batch_applied",
-        "hybrid_single_batch_reason",
+        "dip_sd_single_batch_threshold",
+        "dip_sd_single_batch_applied",
+        "dip_sd_single_batch_reason",
         "dip_sd_model_config",
         "latency_calibration_profile",
         "latency_calibration_enabled",
@@ -1000,6 +1076,25 @@ def _steady_state_enabled(context: RuntimeContext) -> bool:
     return bool(context.method_config.get("dip_sd_solver") or context.run_config.get("method") == "dip_sd")
 
 
+def _steady_state_prefetch_plan_enabled(
+    context: RuntimeContext,
+    *,
+    draft_worker_count: int,
+    planned_batch_count: int,
+) -> bool:
+    if not _steady_state_enabled(context):
+        return False
+    min_batches = max(
+        1,
+        int(context.method_config.get("dip_sd_prefetch_min_planned_batch_count", 1) or 1),
+    )
+    min_workers = max(
+        1,
+        int(context.method_config.get("dip_sd_prefetch_min_worker_count", 1) or 1),
+    )
+    return int(planned_batch_count) >= min_batches and int(draft_worker_count) >= min_workers
+
+
 def _snapshot_session(session: GenerationSession) -> GenerationSession:
     snapshot = GenerationSession(
         request_id=str(session.request_id),
@@ -1020,8 +1115,15 @@ def _steady_state_prefetch_budget(
     accept_result: Any,
     context: RuntimeContext,
 ) -> tuple[int, dict[str, Any]]:
-    source_budget = max(1, int(job.budget.max_tokens))
+    source_budget = int(job.budget.max_tokens)
     remaining = max(0, int(session.remaining_tokens))
+    if source_budget <= 0:
+        return 0, {
+            "prefetch_adaptive_length_enabled": _config_bool(
+                context.method_config.get("dip_sd_prefetch_adaptive_length_enabled", True)
+            ),
+            "prefetch_length_reason": "zero_source_budget",
+        }
     budget = min(source_budget, remaining)
     adaptive_enabled = _config_bool(
         context.method_config.get("dip_sd_prefetch_adaptive_length_enabled", True)
@@ -1074,21 +1176,32 @@ def _prefetch_matches_job(
     prefetch: _PrefetchedDraft | None,
     job: DraftJob,
     session: GenerationSession | None,
+    context: RuntimeContext | None = None,
 ) -> bool:
     if prefetch is None:
         return False
     if session is None:
         return False
+    allow_short_reuse = True
+    if context is not None:
+        allow_short_reuse = _config_bool(context.method_config.get("dip_sd_prefetch_allow_short_reuse", True))
+    budget_ok = int(prefetch.budget_tokens) >= int(job.budget.max_tokens) or (
+        allow_short_reuse and int(prefetch.budget_tokens) > 0
+    )
     return (
         str(prefetch.request_id) == str(job.request_id)
         and str(prefetch.worker_id) == str(job.worker_id)
-        and int(prefetch.budget_tokens) >= int(job.budget.max_tokens)
+        and budget_ok
         and tuple(int(token_id) for token_id in session.prefix_ids) == prefetch.prefix_ids
         and int(session.step_idx) == int(prefetch.step_idx)
     )
 
 
-def _prefetched_draft_history(prefetched_drafts: dict[str, _PrefetchedDraft]) -> dict[str, dict[str, Any]]:
+def _prefetched_draft_history(
+    prefetched_drafts: dict[str, _PrefetchedDraft],
+    *,
+    now_ns: int | None = None,
+) -> dict[str, dict[str, Any]]:
     return {
         str(request_id): {
             "worker_id": str(prefetch.worker_id),
@@ -1096,6 +1209,11 @@ def _prefetched_draft_history(prefetched_drafts: dict[str, _PrefetchedDraft]) ->
             "source_round": int(prefetch.source_round),
             "source_stage": int(prefetch.source_stage),
             "source_batch_id": prefetch.source_batch_id,
+            "is_done": bool(prefetch.future.done()),
+            "submitted_ns": int(prefetch.submitted_ns),
+            "submitted_age_ms": None
+            if now_ns is None
+            else max(0.0, (int(now_ns) - int(prefetch.submitted_ns)) / 1_000_000.0),
         }
         for request_id, prefetch in prefetched_drafts.items()
     }
@@ -1105,12 +1223,21 @@ def _adapt_prefetched_future(
     future: Future[DraftExecutionResult],
     job: DraftJob,
     session: GenerationSession,
+    *,
+    context: RuntimeContext,
 ) -> Future[DraftExecutionResult]:
     adapted: Future[DraftExecutionResult] = Future()
 
     def _complete(source: Future[DraftExecutionResult]) -> None:
         try:
-            adapted.set_result(_adapt_prefetched_draft_result(source.result(), job, session))
+            adapted.set_result(
+                _adapt_prefetched_draft_result(
+                    source.result(),
+                    job,
+                    session,
+                    context=context,
+                )
+            )
         except BaseException as exc:  # pragma: no cover - mirrors Future exception propagation.
             adapted.set_exception(exc)
 
@@ -1122,11 +1249,13 @@ def _adapt_prefetched_draft_result(
     draft_result: DraftExecutionResult,
     job: DraftJob,
     session: GenerationSession,
+    *,
+    context: RuntimeContext,
 ) -> DraftExecutionResult:
     proposal = draft_result.proposal
-    max_tokens = max(0, min(int(job.budget.max_tokens), int(session.remaining_tokens)))
+    requested_tokens = max(0, min(int(job.budget.max_tokens), int(session.remaining_tokens)))
     original_tokens = list(proposal.tokens)
-    reused_tokens = original_tokens[:max_tokens]
+    reused_tokens = original_tokens[:requested_tokens]
     metadata = dict(proposal.metadata or {})
     original_budget = int(
         metadata.get("source_budget_max_tokens")
@@ -1139,13 +1268,27 @@ def _adapt_prefetched_draft_result(
             "steady_state_prefetch": True,
             "prefetch_reused": True,
             "prefetch_truncated": len(reused_tokens) < len(original_tokens),
+            "prefetch_short_reuse": len(original_tokens) < requested_tokens,
             "prefetch_original_draft_length": len(original_tokens),
             "prefetch_original_budget_tokens": original_budget,
-            "prefetch_reused_budget_tokens": int(job.budget.max_tokens),
+            "prefetch_requested_budget_tokens": int(job.budget.max_tokens),
+            "prefetch_reused_budget_tokens": len(reused_tokens),
             "remaining_tokens": int(session.remaining_tokens),
             "allow_bonus": len(reused_tokens) < int(session.remaining_tokens),
         }
     )
+    verify_backend = context.run_config.get("target_linear_verify_backend")
+    if verify_backend is None:
+        verify_backend = context.method_config.get("target_linear_verify_backend")
+    if verify_backend:
+        metadata["linear_verify_backend"] = str(verify_backend)
+    fallback_finish_max_tokens = int(context.method_config.get("target_fallback_finish_max_tokens", 1) or 1)
+    if requested_tokens == 0 and fallback_finish_max_tokens > 1 and int(session.remaining_tokens) > 0:
+        metadata["target_fallback_max_tokens"] = min(
+            int(session.remaining_tokens),
+            fallback_finish_max_tokens,
+        )
+        metadata["target_fallback_finish_requested"] = True
     draft_budget = dict(metadata.get("draft_budget") or {})
     draft_budget.update(
         {

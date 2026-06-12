@@ -595,8 +595,28 @@ class CachedTransformersCausalLMRunner(TransformersCausalLMRunner):
         tail_token_count = 0
 
         if not draft_tokens:
+            generated_tokens: list[int] = []
+            fallback_max_tokens = max(1, int(request.metadata.get("target_fallback_max_tokens") or 1))
+            raw_eos_token_ids = request.metadata.get("eos_token_ids", [])
+            if isinstance(raw_eos_token_ids, int):
+                eos_token_ids = {int(raw_eos_token_ids)}
+            else:
+                eos_token_ids = {int(token_id) for token_id in raw_eos_token_ids}
             if request.allow_bonus:
-                bonus_token = int(torch.argmax(prefix_logits.detach().float()).item())
+                current_key = prefix_key
+                current_logits = prefix_logits
+                for token_index in range(fallback_max_tokens):
+                    token_id = int(torch.argmax(current_logits.detach().float()).item())
+                    generated_tokens.append(token_id)
+                    if token_id in eos_token_ids:
+                        break
+                    if token_index + 1 >= fallback_max_tokens:
+                        break
+                    current_key = (*current_key, token_id)
+                    current_logits, _past, _cache_hit, forward_calls = self._prefix_cache_entry(current_key)
+                    tail_forward_calls += forward_calls
+                if generated_tokens:
+                    bonus_token = generated_tokens[0]
             return LinearForwardOutput(
                 draft_target_tokens=[],
                 bonus_token=bonus_token,
@@ -607,14 +627,47 @@ class CachedTransformersCausalLMRunner(TransformersCausalLMRunner):
                     "batch_size": batch_size,
                     "prefix_cache_hit": prefix_cache_hit,
                     "prefix_forward_call_count": prefix_forward_calls,
+                    "tail_forward_call_count": tail_forward_calls,
+                    "tail_token_count": max(0, len(generated_tokens) - 1),
+                    "target_forward_call_count": prefix_forward_calls + tail_forward_calls,
+                    "kv_cache": True,
+                    "target_fallback_finish": fallback_max_tokens > 1,
+                    "target_fallback_finish_requested": bool(
+                        request.metadata.get("target_fallback_finish_requested")
+                    ),
+                    "target_fallback_max_tokens": fallback_max_tokens,
+                    "target_fallback_generated_tokens": list(generated_tokens),
+                    "target_fallback_generated_token_count": len(generated_tokens),
+                    "target_fallback_extra_forward_call_count": tail_forward_calls,
+                },
+            )
+
+        first_target_token = int(torch.argmax(prefix_logits.detach().float()).item())
+        draft_target_tokens.append(first_target_token)
+        if (
+            request.metadata.get("linear_verify_stop_after_first_mismatch")
+            and draft_tokens
+            and first_target_token != int(draft_tokens[0])
+        ):
+            return LinearForwardOutput(
+                draft_target_tokens=draft_target_tokens,
+                bonus_token=None,
+                metadata={
+                    "linear_forward_kind": "linear_single_pass_kv_cache",
+                    "linear_forward_batch_kind": "linear_single_pass_kv_cache",
+                    "batch_index": batch_index,
+                    "batch_size": batch_size,
+                    "draft_token_count": len(draft_tokens),
+                    "prefix_cache_hit": prefix_cache_hit,
+                    "prefix_forward_call_count": prefix_forward_calls,
                     "tail_forward_call_count": 0,
                     "tail_token_count": 0,
                     "target_forward_call_count": prefix_forward_calls,
                     "kv_cache": True,
+                    "linear_early_mismatch_return": True,
+                    "linear_early_mismatch_at": 0,
                 },
             )
-
-        draft_target_tokens.append(int(torch.argmax(prefix_logits.detach().float()).item()))
         needs_tail_forward = len(draft_tokens) > 1 or bool(request.allow_bonus)
         if needs_tail_forward:
             input_ids = torch.tensor([draft_tokens], dtype=torch.long, device=self.device)

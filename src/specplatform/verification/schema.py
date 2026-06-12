@@ -22,6 +22,7 @@ class LinearVerifyRequest:
     draft_tokens: list[int]
     eos_token_ids: list[int] = field(default_factory=list)
     allow_bonus: bool = True
+    decoding: dict[str, Any] = field(default_factory=dict)
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -33,6 +34,7 @@ class LinearVerifyRequest:
             "draft_tokens": list(self.draft_tokens),
             "eos_token_ids": list(self.eos_token_ids),
             "allow_bonus": bool(self.allow_bonus),
+            "decoding": dict(self.decoding),
             "metadata": dict(self.metadata),
         }
 
@@ -46,6 +48,7 @@ class LinearVerifyRequest:
             draft_tokens=[int(token_id) for token_id in payload["draft_tokens"]],
             eos_token_ids=[int(token_id) for token_id in payload.get("eos_token_ids", [])],
             allow_bonus=bool(payload.get("allow_bonus", True)),
+            decoding=dict(payload.get("decoding", {})),
             metadata=dict(payload.get("metadata", {})),
         )
 
@@ -59,6 +62,7 @@ class LinearVerifyResponse:
     accepted_prefix_len: int
     verified_tokens: list[int]
     bonus_token: int | None = None
+    decoding: dict[str, Any] = field(default_factory=dict)
     metadata: dict[str, Any] = field(default_factory=dict)
     timing: dict[str, Any] = field(default_factory=dict)
 
@@ -70,6 +74,7 @@ class LinearVerifyResponse:
             "accepted_prefix_len": int(self.accepted_prefix_len),
             "verified_tokens": list(self.verified_tokens),
             "bonus_token": self.bonus_token,
+            "decoding": dict(self.decoding),
             "metadata": dict(self.metadata),
             "timing": dict(self.timing),
         }
@@ -84,6 +89,7 @@ class LinearVerifyResponse:
             accepted_prefix_len=int(payload["accepted_prefix_len"]),
             verified_tokens=[int(token_id) for token_id in payload.get("verified_tokens", [])],
             bonus_token=None if bonus_token is None else int(bonus_token),
+            decoding=dict(payload.get("decoding", {})),
             metadata=dict(payload.get("metadata", {})),
             timing=dict(payload.get("timing", {})),
         )
@@ -99,6 +105,7 @@ class TreeVerifyRequest:
     tree: CandidateTree
     eos_token_ids: list[int] = field(default_factory=list)
     allow_bonus: bool = True
+    decoding: dict[str, Any] = field(default_factory=dict)
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -111,6 +118,7 @@ class TreeVerifyRequest:
             "tree": self.tree.to_dict(),
             "eos_token_ids": list(self.eos_token_ids),
             "allow_bonus": bool(self.allow_bonus),
+            "decoding": dict(self.decoding),
             "metadata": dict(self.metadata),
         }
 
@@ -124,6 +132,7 @@ class TreeVerifyRequest:
             tree=CandidateTree.from_dict(dict(payload["tree"])),
             eos_token_ids=[int(token_id) for token_id in payload.get("eos_token_ids", [])],
             allow_bonus=bool(payload.get("allow_bonus", True)),
+            decoding=dict(payload.get("decoding", {})),
             metadata=dict(payload.get("metadata", {})),
         )
 
@@ -138,6 +147,7 @@ class TreeVerifyResponse:
     target_choices: list[dict[str, Any]]
     bonus_token: int | None = None
     rejected_node_ids: list[int] = field(default_factory=list)
+    decoding: dict[str, Any] = field(default_factory=dict)
     metadata: dict[str, Any] = field(default_factory=dict)
     timing: dict[str, Any] = field(default_factory=dict)
 
@@ -150,6 +160,7 @@ class TreeVerifyResponse:
             "target_choices": [dict(choice) for choice in self.target_choices],
             "bonus_token": self.bonus_token,
             "rejected_node_ids": [int(node_id) for node_id in self.rejected_node_ids],
+            "decoding": dict(self.decoding),
             "metadata": dict(self.metadata),
             "timing": dict(self.timing),
         }
@@ -165,6 +176,7 @@ class TreeVerifyResponse:
             target_choices=[dict(choice) for choice in payload.get("target_choices", [])],
             bonus_token=None if bonus_token is None else int(bonus_token),
             rejected_node_ids=[int(node_id) for node_id in payload.get("rejected_node_ids", [])],
+            decoding=dict(payload.get("decoding", {})),
             metadata=dict(payload.get("metadata", {})),
             timing=dict(payload.get("timing", {})),
         )

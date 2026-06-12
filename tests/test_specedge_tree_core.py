@@ -29,6 +29,8 @@ from specplatform.methods import (
 )
 from specplatform.model import (
     CausalLMRunner,
+    LinearForwardInput,
+    LinearForwardOutput,
     ModelBackendCapabilities,
     ModelForwardInput,
     ModelForwardOutput,
@@ -40,6 +42,7 @@ from specplatform.metrics import write_tree_snapshots_jsonl
 from specplatform.runtime import AsyncPipelineRuntimeEngine, GenerationSession, RuntimeEngine
 from specplatform.schedulers import RoundRobinRequestScheduler
 from specplatform.verification import BatchVerifyItem, BatchVerifyRequest, BatchVerifyResponse, BatchVerifyResultItem, HttpTreeVerifierClient, TreeVerifier
+from specplatform.verification.tree import _validate_response_for_request
 from specplatform.verification.schema import TreeVerifyRequest, TreeVerifyResponse
 
 
@@ -396,6 +399,62 @@ class TreeVerifierTest(unittest.TestCase):
         self.assertEqual(result.payload["rejected_node_ids"], [1])
         self.assertIn("target_tree_forward_events", result.timing)
 
+    def test_tree_forward_full_match_bonus_reuses_leaf_choice(self) -> None:
+        class LeafBonusTreeForwardRunner(TreeForwardScriptedCausalLMRunner):
+            def tree_forward(self, request: TreeForwardInput) -> TreeForwardOutput:
+                self.tree_forward_calls.append(request)
+                parent_ids: list[int | None] = []
+                for node in request.nodes:
+                    if node.parent_id not in parent_ids:
+                        parent_ids.append(node.parent_id)
+                for raw_parent_id in request.metadata.get("extra_choice_parent_ids") or []:
+                    parent_id = None if raw_parent_id is None else int(raw_parent_id)
+                    if parent_id not in parent_ids:
+                        parent_ids.append(parent_id)
+                depths = {int(node.node_id): int(node.depth) for node in request.nodes}
+                return TreeForwardOutput(
+                    choices=[
+                        TreeForwardChoice(
+                            parent_node_id=parent_id,
+                            target_token_id=self.next_tokens_by_parent[parent_id],
+                            prefix_len=len(request.prefix_ids) + (0 if parent_id is None else depths[int(parent_id)]),
+                        )
+                        for parent_id in parent_ids
+                    ],
+                    metadata={
+                        "tree_forward_kind": "tree_attention",
+                        "choice_count": len(parent_ids),
+                    },
+                )
+
+        target = LeafBonusTreeForwardRunner({None: 2, 0: 3, 1: 4})
+        verifier = TreeVerifier(model=target)
+        tree = CandidateTree(
+            root_prefix_len=1,
+            nodes=[
+                CandidateNode(0, None, 2, 1, -0.1, "draft-0"),
+                CandidateNode(1, 0, 3, 2, -0.2, "draft-0"),
+            ],
+        )
+        proposal = CandidateProposal(
+            proposal_id="proposal-1",
+            request_id="request-1",
+            worker_id="draft-0",
+            shape="tree",
+            tree=tree,
+            metadata={"prefix_ids": [1], "allow_bonus": True},
+        )
+
+        result = verifier.verify_proposal(proposal, RuntimeContext())
+
+        self.assertEqual(result.payload["accepted_node_ids"], [0, 1])
+        self.assertEqual(result.bonus_token, 4)
+        self.assertTrue(result.metadata["tree_bonus_from_choice"])
+        self.assertEqual(target.single_calls, [])
+        self.assertEqual(target.tree_forward_calls[0].metadata["extra_choice_parent_ids"], [1])
+        self.assertTrue(target.tree_forward_calls[0].metadata["tree_forward_leaf_bonus_choices"])
+        self.assertEqual([event["kind"] for event in result.timing["target_tree_forward_events"]], ["tree_attention"])
+
     def test_tree_verifier_returns_mismatch_correction_even_when_bonus_disabled(self) -> None:
         target = ScriptedCausalLMRunner({(1,): 7})
         verifier = TreeVerifier(model=target)
@@ -580,7 +639,7 @@ class TreeVerifierTest(unittest.TestCase):
             self.assertEqual(event["kind"], "tree_attention_batch")
             self.assertEqual(event["metadata"]["shared_batch_event_id"], response.timing["target_tree_forward_events"][0]["shared_batch_event_id"])
 
-    def test_tree_forward_root_guard_falls_back_when_root_choice_is_inconsistent(self) -> None:
+    def test_tree_forward_root_mismatch_uses_tree_attention_by_default(self) -> None:
         target = TreeForwardScriptedCausalLMRunner({None: 7, 0: 3, 1: 6})
         target.next_tokens_by_prefix = {(1,): 2, (1, 2): 3, (1, 5): 6}
         verifier = TreeVerifier(model=target)
@@ -600,6 +659,37 @@ class TreeVerifierTest(unittest.TestCase):
             shape="tree",
             tree=tree,
             metadata={"prefix_ids": [1], "allow_bonus": False},
+        )
+
+        result = verifier.verify_proposal(proposal, RuntimeContext())
+
+        self.assertEqual(result.payload["accepted_node_ids"], [])
+        self.assertEqual(result.bonus_token, 7)
+        self.assertEqual(len(target.tree_forward_calls), 1)
+        self.assertEqual(target.batch_calls, [])
+        kinds = [event["kind"] for event in result.timing["target_tree_forward_events"]]
+        self.assertEqual(kinds, ["tree_attention"])
+
+    def test_tree_forward_root_guard_falls_back_when_enabled_for_inconsistent_root(self) -> None:
+        target = TreeForwardScriptedCausalLMRunner({None: 7, 0: 3, 1: 6})
+        target.next_tokens_by_prefix = {(1,): 2, (1, 2): 3, (1, 5): 6}
+        verifier = TreeVerifier(model=target)
+        tree = CandidateTree(
+            root_prefix_len=1,
+            nodes=[
+                CandidateNode(0, None, 2, 1, -0.1, "draft-0"),
+                CandidateNode(1, None, 5, 1, -0.2, "draft-0"),
+                CandidateNode(2, 0, 3, 2, -0.3, "draft-0"),
+                CandidateNode(3, 1, 6, 2, -0.4, "draft-0"),
+            ],
+        )
+        proposal = CandidateProposal(
+            proposal_id="proposal-1",
+            request_id="request-1",
+            worker_id="draft-0",
+            shape="tree",
+            tree=tree,
+            metadata={"prefix_ids": [1], "allow_bonus": False, "guard_tree_root_mismatch": True},
         )
 
         result = verifier.verify_proposal(proposal, RuntimeContext())
@@ -641,6 +731,216 @@ class TreeVerifierTest(unittest.TestCase):
         self.assertEqual(result.payload["accepted_node_ids"], [0, 2])
         kinds = [event["kind"] for event in result.timing["target_tree_forward_events"]]
         self.assertEqual(kinds, ["tree_attention", "tree_root_guard", "tree_choice_batch"])
+
+    def test_root_guard_can_substitute_candidate_root_without_choice_fallback(self) -> None:
+        target = TreeForwardScriptedCausalLMRunner({None: 5, 0: 3, 1: 6})
+        target.next_tokens_by_prefix = {(1,): 2}
+        verifier = TreeVerifier(model=target)
+        tree = CandidateTree(
+            root_prefix_len=1,
+            nodes=[
+                CandidateNode(0, None, 2, 1, -0.1, "draft-0"),
+                CandidateNode(1, None, 5, 1, -0.2, "draft-0"),
+                CandidateNode(2, 0, 3, 2, -0.3, "draft-0"),
+                CandidateNode(3, 1, 6, 2, -0.4, "draft-0"),
+            ],
+        )
+        proposal = CandidateProposal(
+            proposal_id="proposal-1",
+            request_id="request-1",
+            worker_id="draft-0",
+            shape="tree",
+            tree=tree,
+            metadata={
+                "prefix_ids": [1],
+                "allow_bonus": False,
+                "force_root_guard": True,
+                "root_guard_substitute_only": True,
+            },
+        )
+
+        result = verifier.verify_proposal(proposal, RuntimeContext())
+
+        self.assertEqual(result.payload["accepted_node_ids"], [0, 2])
+        kinds = [event["kind"] for event in result.timing["target_tree_forward_events"]]
+        self.assertEqual(kinds, ["tree_attention", "tree_root_guard"])
+        self.assertEqual(len(target.tree_forward_calls), 1)
+
+    def test_tree_choice_guard_forces_safe_parent_choices_when_root_matches(self) -> None:
+        target = TreeForwardScriptedCausalLMRunner({None: 2, 0: 9, 1: 6})
+        target.next_tokens_by_prefix = {(1,): 2, (1, 2): 3, (1, 5): 6}
+        verifier = TreeVerifier(model=target)
+        tree = CandidateTree(
+            root_prefix_len=1,
+            nodes=[
+                CandidateNode(0, None, 2, 1, -0.1, "draft-0"),
+                CandidateNode(1, None, 5, 1, -0.2, "draft-0"),
+                CandidateNode(2, 0, 3, 2, -0.3, "draft-0"),
+                CandidateNode(3, 1, 6, 2, -0.4, "draft-0"),
+            ],
+        )
+        proposal = CandidateProposal(
+            proposal_id="proposal-1",
+            request_id="request-1",
+            worker_id="draft-0",
+            shape="tree",
+            tree=tree,
+            metadata={"prefix_ids": [1], "allow_bonus": False, "force_tree_choice_guard": True},
+        )
+
+        result = verifier.verify_proposal(proposal, RuntimeContext())
+
+        self.assertEqual(result.payload["accepted_node_ids"], [0, 2])
+        self.assertEqual(len(target.tree_forward_calls), 1)
+        self.assertEqual(target.batch_calls, [[[1], [1, 2], [1, 5]]])
+        kinds = [event["kind"] for event in result.timing["target_tree_forward_events"]]
+        self.assertEqual(kinds, ["tree_attention", "tree_choice_batch"])
+        self.assertEqual(
+            result.timing["target_tree_forward_events"][-1]["metadata"]["fallback_reason"],
+            "forced_tree_choice_guard",
+        )
+
+    def test_tree_path_repair_corrects_only_committed_path_choice(self) -> None:
+        target = TreeForwardScriptedCausalLMRunner({None: 2, 0: 9, 1: 6})
+        target.next_tokens_by_prefix = {(1, 2): 3}
+        verifier = TreeVerifier(model=target)
+        tree = CandidateTree(
+            root_prefix_len=1,
+            nodes=[
+                CandidateNode(0, None, 2, 1, -0.1, "draft-0"),
+                CandidateNode(1, 0, 9, 2, -0.2, "draft-0"),
+                CandidateNode(2, 0, 3, 2, -0.3, "draft-0"),
+            ],
+        )
+        proposal = CandidateProposal(
+            proposal_id="proposal-1",
+            request_id="request-1",
+            worker_id="draft-0",
+            shape="tree",
+            tree=tree,
+            metadata={
+                "prefix_ids": [1],
+                "allow_bonus": False,
+                "repair_tree_path_choices": True,
+            },
+        )
+
+        result = verifier.verify_proposal(proposal, RuntimeContext())
+
+        self.assertEqual(result.payload["accepted_node_ids"], [0, 2])
+        self.assertEqual(result.bonus_token, None)
+        self.assertEqual(target.single_calls, [[1, 2]])
+        choices = {
+            choice["parent_node_id"]: choice["target_token_id"]
+            for choice in result.payload["target_choices"]
+        }
+        self.assertEqual(choices[None], 2)
+        self.assertEqual(choices[0], 3)
+        kinds = [event["kind"] for event in result.timing["target_tree_forward_events"]]
+        self.assertEqual(kinds, ["tree_attention", "tree_path_repair"])
+        self.assertTrue(result.timing["target_tree_forward_events"][-1]["repaired"])
+
+    def test_tree_branch_repair_corrects_only_branching_committed_choice(self) -> None:
+        target = TreeForwardScriptedCausalLMRunner({None: 2, 0: 9, 1: 6})
+        target.next_tokens_by_prefix = {(1, 2): 3}
+        verifier = TreeVerifier(model=target)
+        tree = CandidateTree(
+            root_prefix_len=1,
+            nodes=[
+                CandidateNode(0, None, 2, 1, -0.1, "draft-0"),
+                CandidateNode(1, 0, 9, 2, -0.2, "draft-0"),
+                CandidateNode(2, 0, 3, 2, -0.3, "draft-0"),
+            ],
+        )
+        proposal = CandidateProposal(
+            proposal_id="proposal-1",
+            request_id="request-1",
+            worker_id="draft-0",
+            shape="tree",
+            tree=tree,
+            metadata={
+                "prefix_ids": [1],
+                "allow_bonus": False,
+                "repair_tree_branch_choices": True,
+            },
+        )
+
+        result = verifier.verify_proposal(proposal, RuntimeContext())
+
+        self.assertEqual(result.payload["accepted_node_ids"], [0, 2])
+        self.assertEqual(target.single_calls, [[1, 2]])
+        choices = {
+            choice["parent_node_id"]: choice["target_token_id"]
+            for choice in result.payload["target_choices"]
+        }
+        self.assertEqual(choices[0], 3)
+        self.assertTrue(result.timing["target_tree_forward_events"][-1]["repaired"])
+        self.assertTrue(result.timing["target_tree_forward_events"][-1]["repair_tree_branch_choices"])
+
+    def test_tree_mismatch_repair_corrects_branching_corrective_token(self) -> None:
+        target = TreeForwardScriptedCausalLMRunner({None: 2, 0: 7})
+        target.next_tokens_by_prefix = {(1, 2): 3}
+        verifier = TreeVerifier(model=target)
+        tree = CandidateTree(
+            root_prefix_len=1,
+            nodes=[
+                CandidateNode(0, None, 2, 1, -0.1, "draft-0"),
+                CandidateNode(1, 0, 9, 2, -0.2, "draft-0"),
+                CandidateNode(2, 0, 3, 2, -0.3, "draft-0"),
+            ],
+        )
+        proposal = CandidateProposal(
+            proposal_id="proposal-1",
+            request_id="request-1",
+            worker_id="draft-0",
+            shape="tree",
+            tree=tree,
+            metadata={
+                "prefix_ids": [1],
+                "allow_bonus": False,
+                "repair_tree_mismatch_choices": True,
+            },
+        )
+
+        result = verifier.verify_proposal(proposal, RuntimeContext())
+
+        self.assertEqual(result.payload["accepted_node_ids"], [0, 2])
+        self.assertEqual(target.single_calls, [[1, 2]])
+        choices = {
+            choice["parent_node_id"]: choice["target_token_id"]
+            for choice in result.payload["target_choices"]
+        }
+        self.assertEqual(choices[0], 3)
+        self.assertTrue(result.timing["target_tree_forward_events"][-1]["repaired"])
+        self.assertTrue(result.timing["target_tree_forward_events"][-1]["repair_tree_mismatch_choices"])
+
+    def test_tree_response_rejects_non_contiguous_accepted_path(self) -> None:
+        tree = CandidateTree(
+            root_prefix_len=1,
+            nodes=[
+                CandidateNode(0, None, 2, 1, -0.1, "draft-0"),
+                CandidateNode(1, None, 5, 1, -0.2, "draft-0"),
+                CandidateNode(2, 0, 3, 2, -0.3, "draft-0"),
+            ],
+        )
+        request = TreeVerifyRequest(
+            request_id="request-1",
+            proposal_id="proposal-1",
+            prefix_ids=[1],
+            tree=tree,
+            allow_bonus=False,
+        )
+        response = TreeVerifyResponse(
+            request_id="request-1",
+            proposal_id="proposal-1",
+            accepted_node_ids=[1, 2],
+            target_choices=[],
+            bonus_token=None,
+            rejected_node_ids=[0],
+        )
+
+        with self.assertRaisesRegex(ValueError, "contiguous root-to-leaf path"):
+            _validate_response_for_request(response, request)
 
     def test_precomputed_root_guard_is_confirmed_before_overriding_tree_forward(self) -> None:
         target = TreeForwardScriptedCausalLMRunner({None: 2})
@@ -738,9 +1038,193 @@ class TreeVerifierTest(unittest.TestCase):
         kinds_b = [event["kind"] for event in responses[1].timing["target_tree_forward_events"]]
         self.assertEqual(kinds_b, ["tree_attention_batch"])
 
+    def test_batch_tree_path_repair_batches_committed_parent_prefixes(self) -> None:
+        class RepairBatchRunner(BatchTreeForwardScriptedCausalLMRunner):
+            def __init__(self) -> None:
+                super().__init__(
+                    {
+                        ((1,), None): 2,
+                        ((1,), 0): 9,
+                        ((4,), None): 5,
+                        ((4,), 0): 8,
+                    }
+                )
+                self.linear_verify_batch_calls: list[list[LinearForwardInput]] = []
+
+            def linear_verify_batch(self, requests: list[LinearForwardInput]) -> list[LinearForwardOutput]:
+                self.linear_verify_batch_calls.append(list(requests))
+                tokens_by_prefix = {
+                    (1, 2): 3,
+                    (4, 5): 6,
+                }
+                return [
+                    LinearForwardOutput(
+                        draft_target_tokens=[],
+                        bonus_token=tokens_by_prefix[tuple(request.prefix_ids)],
+                        metadata={
+                            "linear_forward_batch_kind": "scripted_path_repair_batch",
+                            "target_forward_call_count": 1,
+                        },
+                    )
+                    for request in requests
+                ]
+
+        target = RepairBatchRunner()
+        verifier = TreeVerifier(model=target)
+        request_a = TreeVerifyRequest(
+            request_id="request-a",
+            proposal_id="proposal-a",
+            prefix_ids=[1],
+            tree=CandidateTree(
+                root_prefix_len=1,
+                nodes=[
+                    CandidateNode(0, None, 2, 1, -0.1, "draft-0"),
+                    CandidateNode(1, 0, 9, 2, -0.2, "draft-0"),
+                    CandidateNode(2, 0, 3, 2, -0.3, "draft-0"),
+                ],
+            ),
+            allow_bonus=False,
+            metadata={"repair_tree_path_choices": True},
+        )
+        request_b = TreeVerifyRequest(
+            request_id="request-b",
+            proposal_id="proposal-b",
+            prefix_ids=[4],
+            tree=CandidateTree(
+                root_prefix_len=1,
+                nodes=[
+                    CandidateNode(0, None, 5, 1, -0.1, "draft-1"),
+                    CandidateNode(1, 0, 8, 2, -0.2, "draft-1"),
+                    CandidateNode(2, 0, 6, 2, -0.3, "draft-1"),
+                ],
+            ),
+            allow_bonus=False,
+            metadata={"repair_tree_path_choices": True},
+        )
+
+        responses = verifier.verify_requests_batch([request_a, request_b], batch_id="batch-repair")
+
+        self.assertEqual([response.accepted_node_ids for response in responses], [[0, 2], [0, 2]])
+        self.assertEqual(len(target.linear_verify_batch_calls), 1)
+        self.assertEqual(
+            [request.prefix_ids for request in target.linear_verify_batch_calls[0]],
+            [[1, 2], [4, 5]],
+        )
+        for response in responses:
+            kinds = [event["kind"] for event in response.timing["target_tree_forward_events"]]
+            self.assertEqual(kinds, ["tree_attention_batch", "tree_path_repair"])
+            self.assertTrue(response.timing["target_tree_forward_events"][-1]["repaired"])
+
+    def test_batch_tree_branch_repair_batches_only_branching_parent_prefixes(self) -> None:
+        class RepairBatchRunner(BatchTreeForwardScriptedCausalLMRunner):
+            def __init__(self) -> None:
+                super().__init__(
+                    {
+                        ((1,), None): 2,
+                        ((1,), 0): 9,
+                        ((4,), None): 5,
+                        ((4,), 0): 8,
+                    }
+                )
+                self.linear_verify_batch_calls: list[list[LinearForwardInput]] = []
+
+            def linear_verify_batch(self, requests: list[LinearForwardInput]) -> list[LinearForwardOutput]:
+                self.linear_verify_batch_calls.append(list(requests))
+                tokens_by_prefix = {
+                    (1, 2): 3,
+                    (4, 5): 6,
+                }
+                return [
+                    LinearForwardOutput(
+                        draft_target_tokens=[],
+                        bonus_token=tokens_by_prefix[tuple(request.prefix_ids)],
+                        metadata={
+                            "linear_forward_batch_kind": "scripted_branch_repair_batch",
+                            "target_forward_call_count": 1,
+                        },
+                    )
+                    for request in requests
+                ]
+
+        target = RepairBatchRunner()
+        verifier = TreeVerifier(model=target)
+        request_a = TreeVerifyRequest(
+            request_id="request-a",
+            proposal_id="proposal-a",
+            prefix_ids=[1],
+            tree=CandidateTree(
+                root_prefix_len=1,
+                nodes=[
+                    CandidateNode(0, None, 2, 1, -0.1, "draft-0"),
+                    CandidateNode(1, 0, 9, 2, -0.2, "draft-0"),
+                    CandidateNode(2, 0, 3, 2, -0.3, "draft-0"),
+                ],
+            ),
+            allow_bonus=False,
+            metadata={"repair_tree_branch_choices": True},
+        )
+        request_b = TreeVerifyRequest(
+            request_id="request-b",
+            proposal_id="proposal-b",
+            prefix_ids=[4],
+            tree=CandidateTree(
+                root_prefix_len=1,
+                nodes=[
+                    CandidateNode(0, None, 5, 1, -0.1, "draft-1"),
+                    CandidateNode(1, 0, 8, 2, -0.2, "draft-1"),
+                    CandidateNode(2, 0, 6, 2, -0.3, "draft-1"),
+                ],
+            ),
+            allow_bonus=False,
+            metadata={"repair_tree_branch_choices": True},
+        )
+
+        responses = verifier.verify_requests_batch([request_a, request_b], batch_id="batch-branch-repair")
+
+        self.assertEqual([response.accepted_node_ids for response in responses], [[0, 2], [0, 2]])
+        self.assertEqual(len(target.linear_verify_batch_calls), 1)
+        self.assertEqual(
+            [request.prefix_ids for request in target.linear_verify_batch_calls[0]],
+            [[1, 2], [4, 5]],
+        )
+        for response in responses:
+            self.assertTrue(response.timing["target_tree_forward_events"][-1]["repaired"])
+            self.assertTrue(
+                response.timing["target_tree_forward_events"][-1]["metadata"]["repair_tree_branch_choices"]
+            )
+
 
 class SpecEdgeTreeRuntimeTest(unittest.TestCase):
     """覆盖 tree method 在统一 runtime 里的最小闭环。"""
+
+    def test_proactive_policy_can_be_disabled_by_context(self) -> None:
+        policy = SpecEdgeProactiveDraftPolicy(default_max_depth=1, default_max_branch_width=2, default_max_budget=2)
+        session = GenerationSession(
+            request_id="request-1",
+            prompt_ids=[1],
+            max_new_tokens=4,
+            max_len=16,
+        )
+        tree = CandidateTree(root_prefix_len=1, nodes=[CandidateNode(0, None, 2, 1, -0.1, "draft-0")])
+        proposal = CandidateProposal(
+            proposal_id="proposal-1",
+            request_id="request-1",
+            worker_id="draft-0",
+            shape="tree",
+            tokens=[2],
+            tree=tree,
+            draft_length=1,
+            metadata={"prefix_ids": [1]},
+        )
+
+        self.assertIsNone(
+            policy.propose_proactive(
+                session,
+                proposal,
+                draft_runner=object(),
+                context=RuntimeContext(method_config={"proactive_enabled": False}),
+            )
+        )
 
     def test_tree_runtime_matches_target_greedy_output(self) -> None:
         draft_model = ScriptedCausalLMRunner(

@@ -1,5 +1,6 @@
 import torch
 from torch import nn
+import os
 from transformers.generation.utils import GenerationMixin
 from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
 from transformers.models.qwen3.modeling_qwen3 import (
@@ -108,24 +109,91 @@ class Qwen3Attention(nn.Module):
         attention_mask: torch.Tensor,
         dropout: float = 0.0,
     ):
+        output_dtype = query_states.dtype
         key_states = repeat_kv(key_states, self.num_key_value_groups)
         value_states = repeat_kv(value_states, self.num_key_value_groups)
+        key_states, value_states, attention_mask = _maybe_trim_masked_kv(
+            key_states,
+            value_states,
+            attention_mask,
+        )
+        if _env_flag("SPECPLATFORM_QWEN3_GRAPH_SDPA_FP32", False):
+            query_states = query_states.float()
+            key_states = key_states.float()
+            value_states = value_states.float()
+            if attention_mask is not None:
+                attention_mask = attention_mask.float()
 
         query_states = query_states.contiguous()
         key_states = key_states.contiguous()
         value_states = value_states.contiguous()
+        if os.environ.get("SPECPLATFORM_QWEN3_GRAPH_SDPA_MATH", "").strip().lower() in {"1", "true", "yes", "on"}:
+            from torch.nn.attention import SDPBackend, sdpa_kernel
 
-        attn_output = torch.nn.functional.scaled_dot_product_attention(
-            query_states,
-            key_states,
-            value_states,
-            attn_mask=attention_mask,
-            dropout_p=0.0,
-            scale=self.scaling,
-            is_causal=False,
-        )
+            with sdpa_kernel(SDPBackend.MATH):
+                attn_output = torch.nn.functional.scaled_dot_product_attention(
+                    query_states,
+                    key_states,
+                    value_states,
+                    attn_mask=attention_mask,
+                    dropout_p=0.0,
+                    scale=self.scaling,
+                    is_causal=False,
+                )
+        else:
+            attn_output = torch.nn.functional.scaled_dot_product_attention(
+                query_states,
+                key_states,
+                value_states,
+                attn_mask=attention_mask,
+                dropout_p=0.0,
+                scale=self.scaling,
+                is_causal=False,
+            )
 
-        return attn_output.transpose(1, 2).contiguous()
+        return attn_output.transpose(1, 2).to(dtype=output_dtype).contiguous()
+
+
+def _env_flag(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return bool(default)
+    return str(raw).strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _maybe_trim_masked_kv(
+    key_states: torch.Tensor,
+    value_states: torch.Tensor,
+    attention_mask: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Drop fully masked KV tail columns before SDPA.
+
+    The explicit-KV cache is allocated at a fixed max length for graph capture,
+    but target verification usually only exposes a short prefix.  Keeping a
+    long all-masked tail is mathematically redundant and can perturb bf16 SDPA
+    reductions enough to flip very close greedy ties.
+    """
+    if not _env_flag("SPECPLATFORM_QWEN3_GRAPH_TRIM_MASKED_KV", False):
+        return key_states, value_states, attention_mask
+    if attention_mask is None or attention_mask.size(-1) <= 1:
+        return key_states, value_states, attention_mask
+    is_capturing = False
+    if attention_mask.is_cuda and hasattr(torch.cuda, "is_current_stream_capturing"):
+        is_capturing = bool(torch.cuda.is_current_stream_capturing())
+    if is_capturing:
+        return key_states, value_states, attention_mask
+
+    allowed_columns = torch.isfinite(attention_mask).any(dim=tuple(range(attention_mask.ndim - 1)))
+    if not bool(allowed_columns.any().item()):
+        return key_states, value_states, attention_mask
+    last_allowed = int(torch.nonzero(allowed_columns, as_tuple=False)[-1].item()) + 1
+    if last_allowed >= int(attention_mask.size(-1)):
+        return key_states, value_states, attention_mask
+    return (
+        key_states[..., :last_allowed, :],
+        value_states[..., :last_allowed, :],
+        attention_mask[..., :last_allowed],
+    )
 
 
 class Qwen3DecoderLayer(nn.Module):

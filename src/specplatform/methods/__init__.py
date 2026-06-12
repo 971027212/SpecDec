@@ -13,7 +13,7 @@ from specplatform.methods.base import (
     ReconcileResult,
 )
 from specplatform.methods.dip_sd import DiPSDPlanningPolicy
-from specplatform.methods.linear import GreedyPrefixAcceptancePolicy, LinearCandidateStrategy
+from specplatform.methods.linear import GreedyPrefixAcceptancePolicy, LinearCandidateStrategy, SamplingPrefixAcceptancePolicy
 from specplatform.methods.sled import (
     SLEDAsyncDraftPolicy,
     SLEDAsyncReconcilePolicy,
@@ -60,6 +60,7 @@ __all__ = [
     "SLEDAsyncReconcilePolicy",
     "SLEDDynamicCandidateStrategy",
     "SLEDPlanningPolicy",
+    "SamplingPrefixAcceptancePolicy",
     "SpecEdgeOfficialAcceptancePolicy",
     "SpecEdgeOfficialCandidateStrategy",
     "SpecEdgeOfficialProactiveDraftPolicy",

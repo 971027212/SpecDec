@@ -39,6 +39,37 @@ class TreeDraftGeneration:
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
+def _try_graph_greedy_generation(
+    model: CausalLMRunner,
+    *,
+    prefix_ids: list[int],
+    max_tokens: int,
+    request_id: str | None,
+    runner_id: str,
+    metadata: dict[str, Any],
+    confidence_threshold: float | None = None,
+) -> tuple[list[int], dict[str, Any]] | None:
+    """Use a graph/KV greedy draft backend when the model exposes one."""
+    if bool(metadata.get("disable_graph_greedy_draft", False)):
+        return None
+    generator = getattr(model, "generate_greedy_tokens_graph", None)
+    if not callable(generator):
+        return None
+    result = generator(
+        prefix_ids=list(prefix_ids),
+        max_tokens=int(max_tokens),
+        request_id=request_id,
+        runner_id=str(runner_id),
+        confidence_threshold=confidence_threshold,
+        metadata=dict(metadata),
+    )
+    if result is None:
+        return None
+    result_metadata = dict(result.get("metadata") or {})
+    tokens = [int(token_id) for token_id in list(result.get("tokens") or [])]
+    return tokens, result_metadata
+
+
 @dataclass
 class GreedyDraftRunner:
     """基于 CausalLMRunner 的线性 greedy draft runner。
@@ -85,11 +116,22 @@ class GreedyDraftRunner:
         if max_tokens <= 0:
             return DraftGeneration(tokens=[], metadata=base_metadata)
 
+        graph_generation = _try_graph_greedy_generation(
+            self.model,
+            prefix_ids=prefix_ids,
+            max_tokens=max_tokens,
+            request_id=request_id,
+            runner_id=str(base_metadata["runner_id"]),
+            metadata=base_metadata,
+        )
+        if graph_generation is not None:
+            tokens, graph_metadata = graph_generation
+            return DraftGeneration(tokens=tokens, metadata={**base_metadata, **graph_metadata})
+
         generated_tokens: list[int] = []
         token_forward_events: list[dict[str, Any]] = []
         # 使用副本推进局部 prefix，保证调用者传入的 GenerationSession.prefix_ids 不被修改。
         working_prefix = list(prefix_ids)
-
         for index in range(max_tokens):
             start_ns = perf_counter_ns()
             next_token = self.model.greedy_next_token(working_prefix)
@@ -144,17 +186,46 @@ class GreedyDraftRunner:
             }
         )
 
+        if float(confidence_threshold) <= 0.0:
+            generation = self.generate_tokens(
+                prefix_ids=prefix_ids,
+                max_tokens=max_tokens,
+                request_id=request_id,
+                metadata={**base_metadata, "confidence_threshold": None},
+            )
+            metadata_out = {
+                **dict(generation.metadata),
+                "dynamic_drafting": True,
+                "confidence_threshold": float(confidence_threshold),
+                "draft_confidences": [],
+                "dynamic_stop_reason": "max_tokens" if max_tokens > 0 else "zero_budget",
+                "confidence_fast_path": "threshold_non_positive",
+            }
+            return DraftGeneration(tokens=list(generation.tokens), timing=dict(generation.timing), metadata=metadata_out)
+
         if max_tokens <= 0:
             base_metadata["dynamic_stop_reason"] = "zero_budget"
             base_metadata["draft_confidences"] = []
             return DraftGeneration(tokens=[], metadata=base_metadata)
+
+        graph_generation = _try_graph_greedy_generation(
+            self.model,
+            prefix_ids=prefix_ids,
+            max_tokens=max_tokens,
+            request_id=request_id,
+            runner_id=str(base_metadata["runner_id"]),
+            metadata=base_metadata,
+            confidence_threshold=float(confidence_threshold),
+        )
+        if graph_generation is not None:
+            tokens, graph_metadata = graph_generation
+            return DraftGeneration(tokens=tokens, metadata={**base_metadata, **graph_metadata})
 
         generated_tokens: list[int] = []
         token_forward_events: list[dict[str, Any]] = []
         confidences: list[float] = []
         working_prefix = list(prefix_ids)
         stop_reason = "max_tokens"
-
         for index in range(max_tokens):
             start_ns = perf_counter_ns()
             topk = self.model.next_token_topk(working_prefix, 1)
