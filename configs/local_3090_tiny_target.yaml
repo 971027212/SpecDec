@@ -66,6 +66,25 @@ pipeline:
   max_depth: 2
   proactive_depth: 2
 
+classic_spec:
+  max_draft_tokens: 2
+  allow_bonus: true
+  linear_verify_backend: full_prefill
+  require_sparse_q: true
+  draft_distribution_transport: sparse
+  decoding:
+    mode: sampling
+    temperature: 1.0
+    top_p: 1.0
+    top_k: 16
+  dynamic_lookahead:
+    enabled: true
+    min_tokens: 1
+    initial_tokens: 2
+    max_tokens: 2
+    increase: 1
+    decrease: 1
+
 specedge:
   official: true
   force_root_guard: false

@@ -7,8 +7,14 @@ import json
 import sys
 import tempfile
 import unittest
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+
+from specplatform.core import CandidateProposal, VerificationResult
+from specplatform.draft import DraftGeneration, GreedyDraftRunner
+from specplatform.verification import LinearVerifyRequest, SamplingLinearVerifier
 
 
 def _load_runner_module() -> ModuleType:
@@ -29,7 +35,7 @@ class FourMethodSmokeRunnerTest(unittest.TestCase):
 
     def test_public_methods_include_three_optimized_methods(self) -> None:
         self.runner._validate_public_methods(
-            ["target_only", "specedge_pipeline", "sled_async", "dip_sd"]
+            ["target_only", "specedge_pipeline", "sled_async", "dip_sd", "classic_spec"]
         )
         with self.assertRaisesRegex(ValueError, "linear.*tree_stop_wait.*public method"):
             self.runner._validate_public_methods(["linear", "tree_stop_wait"])
@@ -37,6 +43,628 @@ class FourMethodSmokeRunnerTest(unittest.TestCase):
     def test_default_methods_are_public_method_surface(self) -> None:
         settings = self.runner._settings(SimpleNamespace(**_empty_args()), {})
         self.assertEqual(settings["methods"], list(self.runner.FOUR_METHODS))
+        self.assertNotIn("classic_spec", settings["methods"])
+
+    def test_method_registry_describes_classic_spec_components(self) -> None:
+        recipe = self.runner.DEFAULT_METHOD_REGISTRY.get_recipe("classic_spec")
+
+        self.assertEqual(recipe.runtime, "sync")
+        self.assertEqual(recipe.draft_strategy, "classic_spec_sample")
+        self.assertEqual(recipe.verify_strategy, "linear_batch")
+        self.assertEqual(recipe.scheduler_strategy, "round_robin")
+        self.assertEqual(recipe.acceptance_policy, "sampling_prefix")
+        self.assertEqual(recipe.warmup_draft_types, ("greedy",))
+        self.assertIn("standard_verify_request_builder", recipe.platform_capabilities)
+        self.assertIn("sparse_q_binary_transport", recipe.platform_capabilities)
+        self.assertIn("tensor_native_sampling_verify", recipe.platform_capabilities)
+        self.assertIn("multi_request_batch_verify", recipe.platform_capabilities)
+        self.assertIn(
+            "classic_spec",
+            self.runner.DEFAULT_METHOD_REGISTRY.method_names_with_platform_capability(
+                "target_only_sampling_baseline"
+            ),
+        )
+        self.assertIn(
+            "classic_spec",
+            self.runner.DEFAULT_METHOD_REGISTRY.config_prefixes_with_platform_capability(
+                "target_only_sampling_baseline"
+            ),
+        )
+        self.assertFalse(recipe.is_default)
+        self.assertIn("classic_spec", self.runner.PUBLIC_METHODS)
+
+    def test_public_speculative_recipes_declare_shared_verify_platform_capabilities(self) -> None:
+        for method in ("specedge_pipeline", "sled_async", "dip_sd", "classic_spec"):
+            recipe = self.runner.DEFAULT_METHOD_REGISTRY.get_recipe(method)
+            self.assertIn("standard_verify_request_builder", recipe.platform_capabilities)
+            self.assertIn("multi_request_batch_verify", recipe.platform_capabilities)
+            self.assertIn("compact_verify_payloads", recipe.platform_capabilities)
+            self.assertIn("typed_array_low_copy_payload", recipe.platform_capabilities)
+
+    def test_linear_speculative_recipes_declare_lazy_reject_capability(self) -> None:
+        for method in ("sled_async", "dip_sd", "classic_spec"):
+            recipe = self.runner.DEFAULT_METHOD_REGISTRY.get_recipe(method)
+            self.assertIn("linear_lazy_reject_early_stop", recipe.platform_capabilities)
+        specedge = self.runner.DEFAULT_METHOD_REGISTRY.get_recipe("specedge_pipeline")
+        self.assertNotIn("linear_lazy_reject_early_stop", specedge.platform_capabilities)
+
+    def test_classic_spec_recipe_runs_linear_runtime_components(self) -> None:
+        class FakeDraftModel:
+            max_len = 32
+            runner_id = "classic-draft"
+
+            def next_token_logits(self, prefix_ids: list[int]) -> list[float]:
+                self.prefix_ids = list(prefix_ids)
+                return [0.0, 2.0, 1.0, -1.0]
+
+        class FakeDraftRunner:
+            runner_id = "classic-draft"
+
+            def __init__(self) -> None:
+                self.model = FakeDraftModel()
+
+        class FakeVerifier:
+            def verify_batch(
+                self,
+                proposals: list[object],
+                context: object | None = None,
+            ) -> list[VerificationResult]:
+                self.proposals = list(proposals)
+                self.context = context
+                return [
+                    VerificationResult(
+                        request_id=proposal.request_id,
+                        proposal_id=proposal.proposal_id,
+                        shape=proposal.shape,
+                        accepted_prefix_len=1,
+                        verified_tokens=[proposal.tokens[0]],
+                        bonus_token=9,
+                    )
+                    for proposal in proposals
+                ]
+
+        settings = {
+            "run_id": "run-a",
+            "target_session_namespace": "target-ns",
+            "target_linear_verify_backend": "session_block",
+            "target_linear_batch_session_max_group_size": 8,
+            "target_url": "http://target",
+            "max_new_tokens": 2,
+            "decoding": {"mode": "sampling", "seed": 17},
+            "classic_spec_max_draft_tokens": 2,
+            "classic_spec_allow_bonus": True,
+            "classic_spec_linear_verify_backend": None,
+        }
+        draft_runner = FakeDraftRunner()
+        verifier = FakeVerifier()
+
+        recipe = self.runner.DEFAULT_METHOD_REGISTRY.get_recipe("classic_spec")
+        original_verifier_factory = self.runner._verifier_for_recipe
+        self.runner._verifier_for_recipe = lambda settings, recipe: verifier
+        try:
+            result = self.runner._run_sync_recipe_method(
+                recipe=recipe,
+                settings=settings,
+                method="classic_spec",
+                prompts=[self.runner.PromptSpec(request_id="r0", prompt="p", prompt_ids=[1])],
+                eos_token_ids=[],
+                setup_events=[],
+                draft_runners={"classic-draft": draft_runner},
+            )
+        finally:
+            self.runner._verifier_for_recipe = original_verifier_factory
+
+        proposal = verifier.proposals[0]
+        self.assertEqual(result.request_results[0].output_token_ids, [proposal.tokens[0], 9])
+        self.assertTrue(proposal.proposal_id.startswith("classic-spec-official:r0"))
+        self.assertTrue(proposal.metadata["classic_spec_official"])
+        self.assertEqual(proposal.metadata["decoding_mode"], "sampling")
+        self.assertEqual(len(proposal.metadata["draft_token_distributions"]), len(proposal.tokens))
+        self.assertEqual(len(proposal.metadata["draft_token_distributions"][0]), 4)
+        self.assertAlmostEqual(sum(proposal.metadata["draft_token_distributions"][0]), 1.0)
+        self.assertEqual(proposal.metadata["draft_sample_trace"][0]["token_id"], proposal.tokens[0])
+        self.assertEqual(verifier.context.method_config["target_linear_verify_backend"], "session_block")
+        self.assertEqual(type(self.runner._acceptance_policy_for_recipe(settings, recipe)).__name__, "SamplingPrefixAcceptancePolicy")
+
+    def test_classic_spec_http_sampling_smoke_preserves_draft_distribution(self) -> None:
+        captured: dict[str, object] = {}
+
+        class FakeDraftModel:
+            max_len = 32
+            runner_id = "classic-draft"
+
+            def next_token_logits(self, prefix_ids: list[int]) -> list[float]:
+                self.prefix_ids = list(prefix_ids)
+                return [100.0, -100.0, -100.0, -100.0]
+
+        class FakeDraftRunner:
+            runner_id = "classic-draft"
+
+            def __init__(self) -> None:
+                self.model = FakeDraftModel()
+
+        class FakeTargetModel:
+            def next_token_logits(self, prefix_ids: list[int]) -> list[float]:
+                captured.setdefault("target_prefixes", []).append(list(prefix_ids))
+                return [-100.0, 100.0, -100.0, -100.0]
+
+        verifier = SamplingLinearVerifier(model=FakeTargetModel())
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                content_length = int(self.headers["Content-Length"])
+                payload = json.loads(self.rfile.read(content_length).decode("utf-8"))
+                captured["path"] = self.path
+                captured["payload"] = payload
+                response = verifier.verify_request(LinearVerifyRequest.from_dict(payload))
+                body = json.dumps(response.to_dict()).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return None
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(_shutdown_server, server, thread)
+
+        recipe = self.runner.DEFAULT_METHOD_REGISTRY.get_recipe("classic_spec")
+        strategy = self.runner._candidate_strategy_for_recipe({}, recipe)
+        context = self.runner.RuntimeContext(
+            run_config={"decoding": {"mode": "sampling", "seed": 23, "temperature": 1.0}},
+        )
+        session = self.runner.GenerationSession(
+            request_id="classic-http",
+            prompt_ids=[3],
+            max_new_tokens=2,
+            max_len=8,
+        )
+        proposal = strategy.propose(
+            session,
+            FakeDraftRunner(),
+            self.runner.DraftBudget(max_tokens=1, max_branches=1),
+            context,
+        )
+
+        client = self.runner.HttpLinearVerifierClient(base_url=f"http://127.0.0.1:{server.server_port}")
+        result = client.verify_proposal(proposal, context)
+
+        payload = captured["payload"]
+        self.assertEqual(captured["path"], "/verify_linear")
+        self.assertEqual(payload["decoding"]["mode"], "sampling")
+        self.assertEqual(payload["decoding"]["seed"], 23)
+        self.assertEqual(payload["draft_tokens"], proposal.tokens)
+        self.assertEqual(payload["metadata"]["draft_token_distributions"], proposal.metadata["draft_token_distributions"])
+        self.assertEqual(payload["metadata"]["draft_distribution_format"], "full_vocab")
+        self.assertTrue(payload["metadata"]["classic_spec_official"])
+        self.assertNotIn("draft_sample_trace", payload["metadata"])
+        self.assertTrue(payload["metadata"]["linear_verify_transport_metadata_compacted"])
+        self.assertEqual(result.accepted_prefix_len, 0)
+        self.assertEqual(result.correction_token, 1)
+        self.assertIsNone(result.bonus_token)
+        self.assertTrue(result.metadata["sampling_verifier"])
+        self.assertTrue(result.metadata["sampling_correction"])
+        trace = result.metadata["sampling_trace"][0]
+        self.assertEqual(trace["draft_token"], proposal.tokens[0])
+        self.assertAlmostEqual(
+            trace["draft_prob"],
+            proposal.metadata["draft_token_distributions"][0][proposal.tokens[0]],
+        )
+        self.assertLess(trace["accept_probability"], 1e-6)
+
+    def test_classic_spec_topk_draft_can_emit_sparse_distribution_metadata(self) -> None:
+        class FakeDraftModel:
+            max_len = 32
+            runner_id = "classic-draft"
+
+            def next_token_logits(self, prefix_ids: list[int]) -> list[float]:
+                del prefix_ids
+                return [0.0, 4.0, 1.0, -1.0]
+
+        class FakeDraftRunner:
+            runner_id = "classic-draft"
+
+            def __init__(self) -> None:
+                self.model = FakeDraftModel()
+
+        recipe = self.runner.DEFAULT_METHOD_REGISTRY.get_recipe("classic_spec")
+        strategy = self.runner._candidate_strategy_for_recipe({}, recipe)
+        context = self.runner.RuntimeContext(
+            run_config={"decoding": {"mode": "sampling", "seed": 23, "temperature": 1.0, "top_k": 1}},
+            method_config={
+                "classic_spec_require_sparse_q": True,
+                "classic_spec_draft_distribution_transport": "sparse",
+            },
+        )
+        session = self.runner.GenerationSession(
+            request_id="classic-sparse",
+            prompt_ids=[3],
+            max_new_tokens=2,
+            max_len=8,
+        )
+
+        proposal = strategy.propose(
+            session,
+            FakeDraftRunner(),
+            self.runner.DraftBudget(max_tokens=1, max_branches=1),
+            context,
+        )
+
+        self.assertEqual(proposal.metadata["draft_distribution_format"], "sparse_nonzero")
+        self.assertEqual(proposal.metadata["draft_distribution_vocab_size"], 4)
+        self.assertEqual(proposal.metadata["draft_token_distribution_indices"], [[1]])
+        self.assertEqual(proposal.metadata["draft_token_distribution_values"], [[1.0]])
+        self.assertTrue(proposal.metadata["classic_spec_require_sparse_q"])
+        self.assertNotIn("draft_token_distributions", proposal.metadata)
+        self.assertEqual(proposal.tokens, [1])
+
+    def test_classic_spec_require_sparse_q_rejects_full_vocab_distribution(self) -> None:
+        class FakeDraftModel:
+            max_len = 32
+            runner_id = "classic-draft"
+
+            def next_token_logits(self, prefix_ids: list[int]) -> list[float]:
+                del prefix_ids
+                return [0.0, 0.5, 1.0, -0.5]
+
+        class FakeDraftRunner:
+            runner_id = "classic-draft"
+
+            def __init__(self) -> None:
+                self.model = FakeDraftModel()
+
+        recipe = self.runner.DEFAULT_METHOD_REGISTRY.get_recipe("classic_spec")
+        strategy = self.runner._candidate_strategy_for_recipe({}, recipe)
+        context = self.runner.RuntimeContext(
+            run_config={"decoding": {"mode": "sampling", "seed": 23, "temperature": 1.0}},
+            method_config={"classic_spec_require_sparse_q": True},
+        )
+        session = self.runner.GenerationSession(
+            request_id="classic-require-sparse",
+            prompt_ids=[3],
+            max_new_tokens=2,
+            max_len=8,
+        )
+
+        with self.assertRaisesRegex(ValueError, "require_sparse_q"):
+            strategy.propose(
+                session,
+                FakeDraftRunner(),
+                self.runner.DraftBudget(max_tokens=1, max_branches=1),
+                context,
+            )
+
+    def test_classic_spec_uses_runner_sampled_draft_interface(self) -> None:
+        class SampledDraftRunner:
+            runner_id = "sampled-draft"
+            model = None
+
+            def __init__(self) -> None:
+                self.calls: list[dict[str, object]] = []
+
+            def generate_sampled_tokens(self, **kwargs: object) -> DraftGeneration:
+                self.calls.append(dict(kwargs))
+                return DraftGeneration(
+                    tokens=[2],
+                    metadata={
+                        "runner_id": self.runner_id,
+                        "classic_spec_draft_backend": "fake_sampled_runner",
+                        "draft_distribution_format": "sparse_nonzero",
+                        "draft_distribution_vocab_size": 4,
+                        "draft_token_distribution_indices": [[2]],
+                        "draft_token_distribution_values": [[1.0]],
+                        "draft_token_probs": [1.0],
+                        "draft_token_logprobs": [0.0],
+                        "draft_sample_trace": [{"step": 0, "token_id": 2, "draft_prob": 1.0}],
+                        "draft_sampling_stop_reason": "max_tokens",
+                    },
+                )
+
+        recipe = self.runner.DEFAULT_METHOD_REGISTRY.get_recipe("classic_spec")
+        strategy = self.runner._candidate_strategy_for_recipe({}, recipe)
+        context = self.runner.RuntimeContext(
+            run_config={"decoding": {"mode": "sampling", "seed": 23, "temperature": 1.0, "top_k": 1}},
+            method_config={
+                "classic_spec_require_sparse_q": True,
+                "classic_spec_draft_distribution_transport": "sparse",
+            },
+        )
+        session = self.runner.GenerationSession(
+            request_id="classic-runner-sampled",
+            prompt_ids=[3],
+            max_new_tokens=2,
+            max_len=8,
+        )
+        draft_runner = SampledDraftRunner()
+
+        proposal = strategy.propose(
+            session,
+            draft_runner,
+            self.runner.DraftBudget(max_tokens=1, max_branches=1),
+            context,
+        )
+
+        self.assertEqual(proposal.tokens, [2])
+        self.assertEqual(proposal.metadata["classic_spec_draft_backend"], "fake_sampled_runner")
+        self.assertEqual(proposal.metadata["draft_distribution_format"], "sparse_nonzero")
+        self.assertEqual(draft_runner.calls[0]["proposal_id"], proposal.proposal_id)
+        self.assertEqual(draft_runner.calls[0]["decoding"]["top_k"], 1)
+        self.assertEqual(draft_runner.calls[0]["metadata"]["classic_spec_draft_distribution_transport"], "sparse")
+
+    def test_greedy_draft_runner_uses_graph_sampled_draft_when_available(self) -> None:
+        class Capabilities:
+            def to_dict(self) -> dict[str, object]:
+                return {"backend_name": "fake_graph", "supports_kv_cache": True}
+
+        class FakeGraphModel:
+            runner_id = "fake-graph"
+            device = "cuda:0"
+
+            def __init__(self) -> None:
+                self.calls: list[dict[str, object]] = []
+
+            def backend_capabilities(self) -> Capabilities:
+                return Capabilities()
+
+            def generate_sampled_tokens_graph(self, **kwargs: object) -> dict[str, object]:
+                self.calls.append(dict(kwargs))
+                return {
+                    "tokens": [5],
+                    "metadata": {
+                        "runner_id": "fake-graph",
+                        "classic_spec_draft_backend": "qwen3_graph_sampled_kv",
+                        "graph_sampled_draft": True,
+                        "explicit_kv_cache": True,
+                        "draft_distribution_format": "sparse_nonzero",
+                        "draft_distribution_vocab_size": 8,
+                        "draft_token_distribution_indices": [[5, 3]],
+                        "draft_token_distribution_values": [[0.75, 0.25]],
+                        "draft_token_probs": [0.75],
+                        "draft_token_logprobs": [-0.2876820724517809],
+                        "draft_sample_trace": [{"step": 0, "token_id": 5, "draft_prob": 0.75}],
+                        "draft_sampling_stop_reason": "max_tokens",
+                    },
+                }
+
+        model = FakeGraphModel()
+        runner = GreedyDraftRunner(model=model)
+        generation = runner.generate_sampled_tokens(
+            prefix_ids=[1, 2, 3],
+            max_tokens=1,
+            request_id="req-graph",
+            proposal_id="proposal-graph",
+            decoding={"mode": "sampling", "seed": 7, "temperature": 1.0, "top_k": 2},
+            metadata={"classic_spec_require_sparse_q": True},
+        )
+
+        self.assertEqual(generation.tokens, [5])
+        self.assertTrue(generation.metadata["graph_sampled_draft"])
+        self.assertTrue(generation.metadata["explicit_kv_cache"])
+        self.assertEqual(generation.metadata["draft_distribution_format"], "sparse_nonzero")
+        self.assertEqual(model.calls[0]["prefix_ids"], [1, 2, 3])
+        self.assertEqual(model.calls[0]["proposal_id"], "proposal-graph")
+        self.assertEqual(model.calls[0]["decoding"]["top_k"], 2)
+
+    def test_classic_spec_dynamic_lookahead_uses_hf_heuristic(self) -> None:
+        class FakeDraftModel:
+            max_len = 32
+            runner_id = "classic-draft"
+
+            def next_token_logits(self, prefix_ids: list[int]) -> list[float]:
+                del prefix_ids
+                return [0.0, 4.0, 1.0, -1.0]
+
+        class FakeDraftRunner:
+            runner_id = "classic-draft"
+
+            def __init__(self) -> None:
+                self.model = FakeDraftModel()
+
+        recipe = self.runner.DEFAULT_METHOD_REGISTRY.get_recipe("classic_spec")
+        component_state = {"classic_spec_dynamic_state": {"req-dyn": 2}}
+        strategy = self.runner._candidate_strategy_for_recipe({}, recipe, component_state)
+        policy = self.runner._acceptance_policy_for_recipe({}, recipe, component_state)
+        context = self.runner.RuntimeContext(
+            run_config={"decoding": {"mode": "sampling", "seed": 23, "temperature": 1.0, "top_k": 1}},
+            method_config={
+                "classic_spec_dynamic_lookahead_enabled": True,
+                "classic_spec_dynamic_lookahead_initial_tokens": 2,
+                "classic_spec_dynamic_lookahead_min_tokens": 1,
+                "classic_spec_dynamic_lookahead_max_tokens": 4,
+            },
+        )
+        session = self.runner.GenerationSession(
+            request_id="req-dyn",
+            prompt_ids=[3],
+            max_new_tokens=8,
+            max_len=16,
+        )
+
+        proposal = strategy.propose(
+            session,
+            FakeDraftRunner(),
+            self.runner.DraftBudget(max_tokens=4, max_branches=1),
+            context,
+        )
+        self.assertEqual(len(proposal.tokens), 2)
+        self.assertTrue(proposal.metadata["classic_spec_dynamic_lookahead"])
+
+        accepted_all = VerificationResult(
+            request_id="req-dyn",
+            proposal_id=proposal.proposal_id,
+            shape=proposal.shape,
+            accepted_prefix_len=len(proposal.tokens),
+            verified_tokens=list(proposal.tokens),
+            bonus_token=2,
+            metadata={"sampling_verifier": True, "sampling_stop_reason": "all_accepted_bonus_sampled"},
+        )
+        accepted = policy.accept(proposal, accepted_all, context)
+        self.assertEqual(accepted.metadata["classic_spec_dynamic_lookahead_next"], 4)
+        self.assertEqual(component_state["classic_spec_dynamic_state"]["req-dyn"], 4)
+
+        proposal_after_accept = strategy.propose(
+            session,
+            FakeDraftRunner(),
+            self.runner.DraftBudget(max_tokens=4, max_branches=1),
+            context,
+        )
+        self.assertEqual(len(proposal_after_accept.tokens), 4)
+
+        rejected = VerificationResult(
+            request_id="req-dyn",
+            proposal_id=proposal_after_accept.proposal_id,
+            shape=proposal_after_accept.shape,
+            accepted_prefix_len=1,
+            verified_tokens=[proposal_after_accept.tokens[0], 0],
+            correction_token=0,
+            metadata={"sampling_verifier": True, "sampling_stop_reason": "sampling_rejected"},
+        )
+        rejected_accept = policy.accept(proposal_after_accept, rejected, context)
+        self.assertEqual(rejected_accept.metadata["classic_spec_dynamic_lookahead_next"], 3)
+        self.assertEqual(component_state["classic_spec_dynamic_state"]["req-dyn"], 3)
+
+    def test_sled_async_recipe_builds_async_runtime_components(self) -> None:
+        settings = self.runner._settings(SimpleNamespace(**_empty_args()), {})
+        recipe = self.runner.DEFAULT_METHOD_REGISTRY.get_recipe("sled_async")
+
+        budget = self.runner._draft_budget_for_recipe(settings, recipe)
+        scheduler = self.runner._scheduler_for_recipe(recipe, budget)
+        candidate_strategy = self.runner._candidate_strategy_for_recipe(settings, recipe)
+        acceptance_policy = self.runner._acceptance_policy_for_recipe(settings, recipe)
+        planning_policy = self.runner._planning_policy_for_recipe(settings, recipe, budget)
+        proactive_policy = self.runner._proactive_policy_for_recipe(settings, recipe)
+        reconcile_policy = self.runner._reconcile_policy_for_recipe(recipe)
+        method_config = self.runner._method_config_for_recipe(settings, recipe)
+
+        self.assertEqual(recipe.runtime, "async_overlap")
+        self.assertEqual(recipe.draft_strategy, "confidence_linear")
+        self.assertEqual(recipe.verify_strategy, "linear_batch")
+        self.assertEqual(recipe.scheduler_strategy, "sled_static_queue")
+        self.assertEqual(recipe.acceptance_policy, "greedy_prefix")
+        self.assertEqual(budget.max_tokens, settings["sled_max_speculation_tokens"])
+        self.assertEqual(budget.max_branches, 1)
+        self.assertEqual(type(scheduler).__name__, "RoundRobinRequestScheduler")
+        self.assertEqual(type(candidate_strategy).__name__, "SLEDDynamicCandidateStrategy")
+        self.assertEqual(candidate_strategy.confidence_threshold, settings["sled_confidence_threshold"])
+        self.assertEqual(type(acceptance_policy).__name__, "GreedyPrefixAcceptancePolicy")
+        self.assertEqual(type(planning_policy).__name__, "SLEDPlanningPolicy")
+        self.assertEqual(type(proactive_policy).__name__, "SLEDAsyncDraftPolicy")
+        self.assertEqual(type(reconcile_policy).__name__, "SLEDAsyncReconcilePolicy")
+        self.assertEqual(method_config["sled_static_queue_enabled"], settings["sled_static_queue_enabled"])
+        self.assertEqual(method_config["sled_confidence_threshold"], settings["sled_confidence_threshold"])
+
+    def test_specedge_pipeline_recipe_builds_tree_runtime_components(self) -> None:
+        settings = self.runner._settings(
+            SimpleNamespace(**_empty_args()),
+            {"target": {"tree_verify_mode": "auto_single_full_prefill"}},
+        )
+        recipe = self.runner.DEFAULT_METHOD_REGISTRY.get_recipe("specedge_pipeline")
+        sessions = [
+            self.runner.GenerationSession(
+                request_id="r0",
+                prompt_ids=[1],
+                max_new_tokens=4,
+                max_len=32,
+                eos_token_ids=[],
+            )
+        ]
+
+        component_state = self.runner._component_state_for_recipe(settings, recipe, sessions)
+        method_config = self.runner._prepare_method_config_for_recipe(
+            settings=settings,
+            recipe=recipe,
+            method_config=self.runner._method_config_for_recipe(settings, recipe),
+            component_state=component_state,
+            request_count=len(sessions),
+        )
+        budget = self.runner._draft_budget_for_recipe(settings, recipe)
+        scheduler = self.runner._scheduler_for_recipe(recipe, budget)
+        candidate_strategy = self.runner._candidate_strategy_for_recipe(settings, recipe, component_state)
+        acceptance_policy = self.runner._acceptance_policy_for_recipe(settings, recipe, component_state)
+        verifier = self.runner._verifier_for_recipe(settings, recipe)
+        planning_policy = self.runner._planning_policy_for_recipe(
+            settings,
+            recipe,
+            budget,
+            component_state,
+        )
+        proactive_policy = self.runner._proactive_policy_for_recipe(settings, recipe, component_state)
+        reconcile_policy = self.runner._reconcile_policy_for_recipe(recipe, component_state)
+        run_config = self.runner._run_config_for_recipe(
+            settings=settings,
+            recipe=recipe,
+            method="specedge_pipeline",
+            eos_token_ids=[],
+            method_config=method_config,
+            draft_worker_count=1,
+        )
+
+        official_state = component_state["official_specedge_state"]
+        self.assertEqual(recipe.runtime, "async_overlap")
+        self.assertEqual(recipe.draft_strategy, "specedge_tree")
+        self.assertEqual(recipe.verify_strategy, "tree_batch")
+        self.assertEqual(recipe.scheduler_strategy, "tree_budget")
+        self.assertEqual(recipe.acceptance_policy, "tree_accept")
+        self.assertEqual(budget.max_tokens, settings["tree_max_depth"])
+        self.assertEqual(budget.max_branches, settings["tree_branch_width"])
+        self.assertEqual(type(scheduler).__name__, "RoundRobinRequestScheduler")
+        self.assertEqual(type(verifier).__name__, "HttpTreeVerifierClient")
+        self.assertEqual(type(candidate_strategy).__name__, "SpecEdgeOfficialCandidateStrategy")
+        self.assertEqual(type(acceptance_policy).__name__, "SpecEdgeOfficialAcceptancePolicy")
+        self.assertEqual(type(planning_policy).__name__, "SpecEdgePipelinePlanningPolicy")
+        self.assertEqual(type(proactive_policy).__name__, "SpecEdgeOfficialProactiveDraftPolicy")
+        self.assertEqual(type(reconcile_policy).__name__, "SpecEdgeOfficialReconcilePolicy")
+        self.assertIs(candidate_strategy.state, official_state)
+        self.assertIs(acceptance_policy.state, official_state)
+        self.assertIs(planning_policy.official_state, official_state)
+        self.assertIs(proactive_policy.state, official_state)
+        self.assertIs(reconcile_policy.state, official_state)
+        self.assertTrue(method_config["official_specedge_state"])
+        self.assertEqual(method_config["target_tree_verify_mode"], "full_prefill")
+        self.assertEqual(run_config["target_tree_verify_mode"], "full_prefill")
+        self.assertNotIn("target_linear_verify_backend", run_config)
+
+    def test_dip_sd_recipe_builds_distributed_runtime_components(self) -> None:
+        settings = self.runner._settings(SimpleNamespace(**_empty_args()), {})
+        recipe = self.runner.DEFAULT_METHOD_REGISTRY.get_recipe("dip_sd")
+        component_state: dict[str, object] = {}
+
+        budget = self.runner._draft_budget_for_recipe(settings, recipe)
+        scheduler = self.runner._scheduler_for_recipe(recipe, budget)
+        candidate_strategy = self.runner._candidate_strategy_for_recipe(settings, recipe, component_state)
+        acceptance_policy = self.runner._acceptance_policy_for_recipe(settings, recipe, component_state)
+        verifier = self.runner._verifier_for_recipe(settings, recipe)
+        method_config = self.runner._method_config_for_recipe(settings, recipe)
+        planning_policy = self.runner._planning_policy_for_recipe(
+            settings,
+            recipe,
+            budget,
+            component_state,
+        )
+
+        self.assertEqual(recipe.runtime, "distributed_stage")
+        self.assertEqual(recipe.draft_strategy, "linear_greedy")
+        self.assertEqual(recipe.verify_strategy, "linear_batch")
+        self.assertEqual(recipe.scheduler_strategy, "dip_sd_stage")
+        self.assertEqual(recipe.acceptance_policy, "greedy_prefix")
+        self.assertEqual(budget.max_tokens, settings["dip_sd_max_draft_length"])
+        self.assertEqual(budget.max_branches, 1)
+        self.assertEqual(type(scheduler).__name__, "RoundRobinRequestScheduler")
+        self.assertEqual(type(candidate_strategy).__name__, "LinearCandidateStrategy")
+        self.assertEqual(candidate_strategy.proposal_prefix, "dip-sd-linear")
+        self.assertEqual(type(acceptance_policy).__name__, "GreedyPrefixAcceptancePolicy")
+        self.assertEqual(type(verifier).__name__, "HttpLinearVerifierClient")
+        self.assertEqual(type(planning_policy).__name__, "DiPSDPlanningPolicy")
+        self.assertEqual(planning_policy.max_draft_length, settings["dip_sd_max_draft_length"])
+        self.assertEqual(method_config["dip_sd_solver"], settings["dip_sd_solver"])
+        self.assertEqual(
+            method_config["target_linear_verify_backend"],
+            settings["target_linear_verify_backend"],
+        )
 
     def test_target_linear_batch_session_group_size_setting_is_optional(self) -> None:
         settings = self.runner._settings(
@@ -137,7 +765,200 @@ class FourMethodSmokeRunnerTest(unittest.TestCase):
 
         self.assertEqual(settings["decoding"]["mode"], "sampling")
         self.assertEqual(settings["decoding"]["temperature"], 0.7)
+        self.assertEqual(settings["target_only_baseline"], "target_only_sampling")
         self.assertEqual(policy.__class__.__name__, "SamplingPrefixAcceptancePolicy")
+
+    def test_classic_spec_methods_default_to_target_only_sampling_baseline(self) -> None:
+        settings = self.runner._settings(
+            SimpleNamespace(**_empty_args()),
+            {"run": {"methods": ["target_only", "classic_spec"]}},
+        )
+
+        self.assertEqual(settings["methods"], ["target_only", "classic_spec"])
+        self.assertEqual(settings["target_only_baseline"], "target_only_sampling")
+
+    def test_classic_spec_sparse_topk_config_flows_to_method_config(self) -> None:
+        settings = self.runner._settings(
+            SimpleNamespace(**_empty_args()),
+            {
+                "run": {"methods": ["classic_spec"]},
+                "classic_spec": {
+                    "require_sparse_q": True,
+                    "draft_distribution_transport": "sparse",
+                    "decoding": {
+                        "mode": "sampling",
+                        "temperature": 1.0,
+                        "top_p": 1.0,
+                        "top_k": 64,
+                    },
+                },
+            },
+        )
+        method_config = self.runner._classic_spec_method_config(settings)
+
+        self.assertTrue(method_config["classic_spec_require_sparse_q"])
+        self.assertEqual(method_config["classic_spec_draft_distribution_transport"], "sparse")
+        self.assertEqual(method_config["decoding"]["mode"], "sampling")
+        self.assertEqual(method_config["decoding"]["top_k"], 64)
+        self.assertEqual(settings["decoding"]["mode"], "sampling")
+        self.assertEqual(settings["decoding"]["top_k"], 64)
+
+    def test_target_only_sampling_request_carries_decoding_metadata(self) -> None:
+        calls: list[dict[str, object]] = []
+
+        class FakeTargetOnlyClient:
+            def __init__(self, *, base_url: str) -> None:
+                self.base_url = base_url
+
+            def generate(self, **kwargs: object) -> tuple[object, dict[str, object]]:
+                calls.append({"base_url": self.base_url, **dict(kwargs)})
+                return (
+                    SimpleNamespace(
+                        request_id=kwargs["request_id"],
+                        generated_tokens=[7],
+                        stop_reason="length",
+                        metadata={"target_only_backend": "target_only_sampling"},
+                        timing={"target_generate_mode": "target_only_sampling"},
+                    ),
+                    {"client_events": []},
+                )
+
+        original_client = self.runner.HttpGreedyGeneratorClient
+        self.runner.HttpGreedyGeneratorClient = FakeTargetOnlyClient
+        try:
+            result = self.runner._run_target_only(
+                settings={
+                    "run_id": "sampling-run",
+                    "target_url": "http://target",
+                    "target_only_baseline": "target_only_sampling",
+                    "max_new_tokens": 1,
+                    "decoding": {"mode": "sampling", "seed": 17, "temperature": 1.0},
+                },
+                prompts=[self.runner.PromptSpec(request_id="req-1", prompt="", prompt_ids=[3])],
+                eos_token_ids=[9],
+                setup_events=[],
+            )
+        finally:
+            self.runner.HttpGreedyGeneratorClient = original_client
+
+        self.assertEqual(result.request_results[0].output_token_ids, [7])
+        metadata = calls[0]["metadata"]
+        self.assertEqual(metadata["target_only_baseline"], "target_only_sampling")
+        self.assertEqual(metadata["decoding"], {"mode": "sampling", "seed": 17, "temperature": 1.0})
+        self.assertEqual(metadata["decoding_mode"], "sampling")
+
+    def test_sampling_acceptance_marks_rejection_correction_and_commits_sampled_cache(self) -> None:
+        class CommitModel:
+            def __init__(self) -> None:
+                self.calls: list[dict[str, object]] = []
+
+            def commit_greedy_draft_acceptance(self, **kwargs: object) -> dict[str, object]:
+                self.calls.append(dict(kwargs))
+                return {"greedy_draft_accept_cache_commit": True}
+
+        model = CommitModel()
+        policy = self.runner.SamplingPrefixAcceptancePolicy()
+        proposal = CandidateProposal(
+            proposal_id="classic:p0",
+            request_id="req-1",
+            worker_id="draft-0",
+            shape="linear",
+            tokens=[4, 5],
+            metadata={"runner_id": "draft-0", "prefix_ids": [1, 2]},
+        )
+        verification = VerificationResult(
+            request_id="req-1",
+            proposal_id="classic:p0",
+            shape="linear",
+            accepted_prefix_len=1,
+            verified_tokens=[4, 9],
+            correction_token=9,
+            metadata={
+                "sampling_verifier": True,
+                "sampling_correction": True,
+                "sampling_stop_reason": "sampling_rejected",
+                "sampling_rejected_at": 1,
+                "sampling_correction_token": 9,
+                "fixed_seed_reproducible": True,
+            },
+        )
+
+        accepted = policy.accept(proposal, verification, self.runner.RuntimeContext())
+        committed = policy.commit_acceptance(
+            proposal,
+            verification,
+            accepted,
+            self.runner.RuntimeContext(),
+            draft_runners={"draft-0": SimpleNamespace(model=model)},
+        )
+
+        self.assertEqual(accepted.accepted_tokens, [4])
+        self.assertEqual(accepted.rejected_tokens, [5])
+        self.assertEqual(accepted.correction_token, 9)
+        self.assertIsNone(accepted.bonus_token)
+        self.assertEqual(accepted.output_token_ids, [4, 9])
+        self.assertEqual(accepted.metadata["sampling_target_sample_role"], "rejection_correction")
+        self.assertEqual(accepted.metadata["sampling_target_sample_token"], 9)
+        self.assertEqual(accepted.metadata["sampling_rejected_at"], 1)
+        self.assertEqual(accepted.metadata["sampling_correction_token"], 9)
+        self.assertEqual(accepted.metadata["output_token_roles"], ["accepted_draft", "rejection_correction"])
+        self.assertTrue(accepted.metadata["classic_spec_official_acceptance"])
+        self.assertEqual(
+            model.calls,
+            [
+                {
+                    "request_id": "req-1",
+                    "runner_id": "draft-0",
+                    "prefix_ids": [1, 2],
+                    "draft_tokens": [4, 5],
+                    "accepted_tokens": [4],
+                    "bonus_token": 9,
+                }
+            ],
+        )
+        self.assertTrue(committed.metadata["sampling_draft_cache_commit"]["sampling_draft_cache_commit"])
+        self.assertEqual(
+            committed.metadata["sampling_draft_cache_commit"]["sampling_target_sample_role"],
+            "rejection_correction",
+        )
+        self.assertEqual(committed.metadata["sampling_draft_cache_commit"]["sampling_target_sample_token"], 9)
+
+    def test_sampling_acceptance_marks_all_accepted_bonus(self) -> None:
+        policy = self.runner.SamplingPrefixAcceptancePolicy()
+        proposal = CandidateProposal(
+            proposal_id="classic:p1",
+            request_id="req-1",
+            worker_id="draft-0",
+            shape="linear",
+            tokens=[4, 5],
+            metadata={"runner_id": "draft-0", "prefix_ids": [1, 2]},
+        )
+        verification = VerificationResult(
+            request_id="req-1",
+            proposal_id="classic:p1",
+            shape="linear",
+            accepted_prefix_len=2,
+            verified_tokens=[4, 5],
+            bonus_token=8,
+            metadata={
+                "sampling_verifier": True,
+                "sampling_correction": False,
+                "sampling_stop_reason": "all_accepted_bonus_sampled",
+                "sampling_bonus_token": 8,
+            },
+        )
+
+        accepted = policy.accept(proposal, verification, self.runner.RuntimeContext())
+
+        self.assertEqual(accepted.accepted_tokens, [4, 5])
+        self.assertEqual(accepted.rejected_tokens, [])
+        self.assertEqual(accepted.output_token_ids, [4, 5, 8])
+        self.assertEqual(accepted.metadata["sampling_target_sample_role"], "all_accepted_bonus")
+        self.assertEqual(accepted.metadata["sampling_bonus_token"], 8)
+        self.assertEqual(
+            accepted.metadata["output_token_roles"],
+            ["accepted_draft", "accepted_draft", "all_accepted_bonus"],
+        )
 
     def test_old_fast_path_experiment_flags_default_off(self) -> None:
         settings = self.runner._settings(SimpleNamespace(**_empty_args()), {})
@@ -552,6 +1373,8 @@ def _empty_args() -> dict[str, object]:
         "sample_count",
         "max_new_tokens",
         "draft_tokens",
+        "classic_spec_max_draft_tokens",
+        "classic_spec_linear_verify_backend",
         "tree_max_depth",
         "tree_branch_width",
         "tree_max_budget",
@@ -589,6 +1412,12 @@ def _empty_args() -> dict[str, object]:
         }
     )
     return args
+
+
+def _shutdown_server(server: HTTPServer, thread: threading.Thread) -> None:
+    server.shutdown()
+    thread.join(timeout=2)
+    server.server_close()
 
 
 if __name__ == "__main__":

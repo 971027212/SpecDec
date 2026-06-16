@@ -25,6 +25,7 @@ class VerificationResult:
     shape: ProposalShape
     accepted_prefix_len: int | None = None
     verified_tokens: list[int] | None = None
+    correction_token: int | None = None
     bonus_token: int | None = None
     logits: Any | None = None
     timing: dict[str, Any] = field(default_factory=dict)
@@ -44,6 +45,7 @@ class AcceptResult:
     proposal_id: str
     accepted_tokens: list[int] = field(default_factory=list)
     rejected_tokens: list[int] = field(default_factory=list)
+    correction_token: int | None = None
     bonus_token: int | None = None
     stop_reason: str | None = None
     timing: dict[str, Any] = field(default_factory=dict)
@@ -53,6 +55,8 @@ class AcceptResult:
     def output_token_ids(self) -> list[int]:
         """按写回顺序合并 accepted tokens 和可选 bonus token。"""
         output = list(self.accepted_tokens)
-        if self.bonus_token is not None:
+        if self.correction_token is not None:
+            output.append(int(self.correction_token))
+        elif self.bonus_token is not None:
             output.append(int(self.bonus_token))
         return output

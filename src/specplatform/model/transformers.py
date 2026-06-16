@@ -23,6 +23,10 @@ from specplatform.model.base import (
     TreeForwardInput,
     TreeForwardOutput,
 )
+from specplatform.verification.early_stop import (
+    linear_early_mismatch_metadata,
+    linear_verify_stop_after_first_mismatch_enabled,
+)
 
 
 @dataclass
@@ -645,7 +649,7 @@ class CachedTransformersCausalLMRunner(TransformersCausalLMRunner):
         first_target_token = int(torch.argmax(prefix_logits.detach().float()).item())
         draft_target_tokens.append(first_target_token)
         if (
-            request.metadata.get("linear_verify_stop_after_first_mismatch")
+            linear_verify_stop_after_first_mismatch_enabled(request.metadata)
             and draft_tokens
             and first_target_token != int(draft_tokens[0])
         ):
@@ -664,8 +668,7 @@ class CachedTransformersCausalLMRunner(TransformersCausalLMRunner):
                     "tail_token_count": 0,
                     "target_forward_call_count": prefix_forward_calls,
                     "kv_cache": True,
-                    "linear_early_mismatch_return": True,
-                    "linear_early_mismatch_at": 0,
+                    **linear_early_mismatch_metadata(0),
                 },
             )
         needs_tail_forward = len(draft_tokens) > 1 or bool(request.allow_bonus)

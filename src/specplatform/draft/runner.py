@@ -13,7 +13,16 @@ from time import perf_counter_ns
 from typing import Any
 
 from specplatform.core import CandidateNode, CandidateTree
+from specplatform.draft.distribution import (
+    draft_distribution_is_sparse_smaller,
+    draft_distribution_metadata,
+)
 from specplatform.model import CausalLMRunner
+from specplatform.verification.sampling import (
+    SamplingConfig,
+    sampling_distribution_from_logits,
+    sampling_rng_for_key,
+)
 
 
 @dataclass(frozen=True)
@@ -68,6 +77,115 @@ def _try_graph_greedy_generation(
     result_metadata = dict(result.get("metadata") or {})
     tokens = [int(token_id) for token_id in list(result.get("tokens") or [])]
     return tokens, result_metadata
+
+
+def _try_graph_sampled_generation(
+    model: CausalLMRunner,
+    *,
+    prefix_ids: list[int],
+    max_tokens: int,
+    request_id: str | None,
+    proposal_id: str | None,
+    runner_id: str,
+    decoding: dict[str, Any],
+    eos_token_ids: list[int],
+    metadata: dict[str, Any],
+) -> tuple[list[int], dict[str, Any]] | None:
+    """Use a graph/KV classic-sampling draft backend when available."""
+    if bool(metadata.get("disable_graph_sampled_draft", False)):
+        return None
+    generator = getattr(model, "generate_sampled_tokens_graph", None)
+    if not callable(generator):
+        return None
+    config = _sampling_config_from_decoding(decoding)
+    rng = sampling_rng_for_key(config, request_id, proposal_id)
+    result = generator(
+        prefix_ids=list(prefix_ids),
+        max_tokens=int(max_tokens),
+        request_id=request_id,
+        proposal_id=proposal_id,
+        runner_id=str(runner_id),
+        decoding=dict(decoding),
+        eos_token_ids=list(eos_token_ids),
+        rng=rng,
+        metadata=dict(metadata),
+    )
+    if result is None:
+        return None
+    result_metadata = dict(result.get("metadata") or {})
+    tokens = [int(token_id) for token_id in list(result.get("tokens") or [])]
+    return tokens, result_metadata
+
+
+def _normalize_sampling_decoding(decoding: dict[str, Any]) -> dict[str, Any]:
+    normalized = dict(decoding)
+    normalized["mode"] = "sampling"
+    normalized["temperature"] = float(normalized.get("temperature", 1.0) or 1.0)
+    normalized["top_p"] = float(normalized.get("top_p", 1.0) or 1.0)
+    raw_top_k = normalized.get("top_k")
+    normalized["top_k"] = None if raw_top_k is None or str(raw_top_k) == "" else int(raw_top_k)
+    raw_seed = normalized.get("seed")
+    normalized["seed"] = None if raw_seed is None or str(raw_seed) == "" else int(raw_seed)
+    return normalized
+
+
+def _sampling_config_from_decoding(decoding: dict[str, Any]) -> SamplingConfig:
+    normalized = _normalize_sampling_decoding(decoding)
+    return SamplingConfig(
+        mode="sampling",
+        temperature=float(normalized["temperature"]),
+        top_p=float(normalized["top_p"]),
+        top_k=normalized["top_k"],
+        seed=normalized["seed"],
+    )
+
+
+def _sampled_distribution_metadata(
+    distributions: list[list[float]],
+    *,
+    metadata: dict[str, Any],
+) -> dict[str, Any]:
+    transport = str(
+        metadata.get("draft_distribution_transport")
+        or metadata.get("classic_spec_draft_distribution_transport")
+        or "auto"
+    ).strip().lower()
+    require_sparse_q = _boolish(
+        metadata.get("classic_spec_require_sparse_q")
+        if "classic_spec_require_sparse_q" in metadata
+        else metadata.get("require_sparse_q", False)
+    )
+    return draft_distribution_metadata(
+        distributions,
+        transport=transport,
+        require_sparse_q=require_sparse_q,
+        require_sparse_key="classic_spec_require_sparse_q",
+        method_label="classic_spec",
+    )
+
+
+def _sparse_is_smaller(distributions: list[list[float]]) -> bool:
+    return draft_distribution_is_sparse_smaller(distributions)
+
+
+def _boolish(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return str(value).strip().lower() in {"1", "true", "yes", "on", "enabled"}
+
+
+def _sample_index_with_uniform(probs: list[float], rng: Any) -> tuple[int, float]:
+    threshold = rng.random()
+    cumulative = 0.0
+    for index, prob in enumerate(probs):
+        cumulative += float(prob)
+        if threshold <= cumulative:
+            return index, threshold
+    return len(probs) - 1, threshold
 
 
 @dataclass
@@ -150,6 +268,146 @@ class GreedyDraftRunner:
             working_prefix.append(next_token)
 
         base_metadata["draft_token_forward_events"] = token_forward_events
+        return DraftGeneration(tokens=generated_tokens, metadata=base_metadata)
+
+    def generate_sampled_tokens(
+        self,
+        *,
+        prefix_ids: list[int],
+        max_tokens: int,
+        request_id: str | None = None,
+        proposal_id: str | None = None,
+        decoding: dict[str, Any] | None = None,
+        eos_token_ids: list[int] | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> DraftGeneration:
+        """Generate official classic-spec draft tokens from q.
+
+        The method returns sampled draft tokens plus the per-step q
+        distributions needed by the target verifier for min(1, p / q) and
+        residual correction.  Backends may override the inner loop with
+        prefill+KV decode without changing the classic speculative-decoding
+        semantics.
+        """
+
+        if not prefix_ids:
+            raise ValueError("GreedyDraftRunner.generate_sampled_tokens requires a non-empty prefix.")
+
+        decoding = _normalize_sampling_decoding(decoding or {})
+        eos_token_ids = [int(token_id) for token_id in list(eos_token_ids or [])]
+        base_metadata = {**dict(self.metadata), **dict(metadata or {})}
+        runner_id = str(base_metadata.get("runner_id") or self.runner_id or self.model.runner_id)
+        base_metadata.update(
+            {
+                "request_id": request_id,
+                "proposal_id": proposal_id,
+                "runner_id": runner_id,
+                "device": getattr(self.model, "device", None),
+                "backend_capabilities": self.model.backend_capabilities().to_dict(),
+                "prefix_ids": list(prefix_ids),
+                "max_tokens": int(max_tokens),
+                "decoding": dict(decoding),
+                "decoding_mode": "sampling",
+                "classic_spec_official": True,
+                "classic_spec_draft_backend": "draft_runner_sampled",
+            }
+        )
+
+        if max_tokens <= 0:
+            base_metadata.update(
+                {
+                    "draft_sampling_stop_reason": "zero_budget",
+                    "draft_token_probs": [],
+                    "draft_token_logprobs": [],
+                    "draft_sample_trace": [],
+                    "draft_distribution_format": "sparse_nonzero",
+                    "draft_distribution_vocab_size": 0,
+                    "draft_token_distribution_indices": [],
+                    "draft_token_distribution_values": [],
+                    "classic_spec_require_sparse_q": _boolish(
+                        base_metadata.get("classic_spec_require_sparse_q")
+                    ),
+                }
+            )
+            return DraftGeneration(tokens=[], metadata=base_metadata)
+
+        graph_generation = _try_graph_sampled_generation(
+            self.model,
+            prefix_ids=prefix_ids,
+            max_tokens=max_tokens,
+            request_id=request_id,
+            proposal_id=proposal_id,
+            runner_id=runner_id,
+            decoding=decoding,
+            eos_token_ids=eos_token_ids,
+            metadata=base_metadata,
+        )
+        if graph_generation is not None:
+            tokens, graph_metadata = graph_generation
+            return DraftGeneration(tokens=tokens, metadata={**base_metadata, **graph_metadata})
+
+        config = _sampling_config_from_decoding(decoding)
+        rng = sampling_rng_for_key(config, request_id, proposal_id)
+        generated_tokens: list[int] = []
+        token_forward_events: list[dict[str, Any]] = []
+        distributions: list[list[float]] = []
+        token_probs: list[float] = []
+        token_logprobs: list[float] = []
+        sample_trace: list[dict[str, Any]] = []
+        working_prefix = [int(token_id) for token_id in prefix_ids]
+        stop_reason = "max_tokens"
+
+        for index in range(int(max_tokens)):
+            start_ns = perf_counter_ns()
+            logits = self.model.next_token_logits(working_prefix)
+            end_ns = perf_counter_ns()
+            distribution = sampling_distribution_from_logits(logits, config)
+            token_id, uniform = _sample_index_with_uniform(distribution, rng)
+            token_prob = float(distribution[token_id])
+            if token_prob <= 0.0:
+                raise ValueError("classic_spec sampled a token with zero draft probability.")
+            generated_tokens.append(int(token_id))
+            distributions.append(distribution)
+            token_probs.append(token_prob)
+            token_logprobs.append(math.log(token_prob))
+            token_forward_events.append(
+                {
+                    "index": index,
+                    "prefix_len": len(working_prefix),
+                    "token_id": int(token_id),
+                    "start_ns": start_ns,
+                    "end_ns": end_ns,
+                    "duration_ms": (end_ns - start_ns) / 1_000_000,
+                    "classic_spec_sampled_draft": True,
+                    "sampled_forward_kind": "sequential_next_token_fallback",
+                }
+            )
+            sample_trace.append(
+                {
+                    "step": index,
+                    "prefix_len": len(working_prefix),
+                    "token_id": int(token_id),
+                    "draft_prob": token_prob,
+                    "draft_logprob": math.log(token_prob),
+                    "uniform": uniform,
+                }
+            )
+            working_prefix.append(int(token_id))
+            if int(token_id) in eos_token_ids:
+                stop_reason = "draft_eos"
+                break
+
+        base_metadata.update(
+            {
+                "classic_spec_draft_backend": "sequential_next_token_fallback",
+                "draft_token_forward_events": token_forward_events,
+                "draft_token_probs": token_probs,
+                "draft_token_logprobs": token_logprobs,
+                "draft_sample_trace": sample_trace,
+                "draft_sampling_stop_reason": stop_reason,
+                **_sampled_distribution_metadata(distributions, metadata=base_metadata),
+            }
+        )
         return DraftGeneration(tokens=generated_tokens, metadata=base_metadata)
 
     def generate_tokens_until_confidence_drop(

@@ -5,6 +5,40 @@ token，也不修改 GenerationSession。
 """
 
 from specplatform.verification.base import VerifierBackend
+from specplatform.verification.baseline import (
+    TARGET_ONLY_BACKEND_ALIASES,
+    TARGET_ONLY_BASELINE_KEY,
+    TARGET_ONLY_GREEDY_LOOP_BASELINE,
+    TARGET_ONLY_KV_DECODE_BASELINE,
+    TARGET_ONLY_SAMPLING_BASELINE,
+    TARGET_ONLY_SAMPLING_BASELINE_ALIASES,
+    apply_target_only_sampling_baseline_config,
+    default_target_only_baseline,
+    method_names_require_target_only_sampling_baseline,
+    normalize_target_only_baseline,
+    sampling_decoding_config,
+    target_only_backend_aliases,
+    target_only_backend_matches,
+    target_only_sampling_baseline_enabled,
+    target_only_sampling_request_metadata,
+)
+from specplatform.verification.batching import annotate_batch_chunk_results, verify_batch_with_chunking
+from specplatform.verification.binary_payload import (
+    DEFAULT_BINARY_ENVELOPE_MAGIC,
+    DEFAULT_BLOB_METADATA_KEY,
+    array_from_blob,
+    array_values_to_blob,
+    pack_binary_envelope,
+    unpack_binary_envelope,
+)
+from specplatform.verification.early_stop import (
+    LINEAR_EARLY_MISMATCH_AT_KEY,
+    LINEAR_EARLY_MISMATCH_RETURN_KEY,
+    LINEAR_VERIFY_STOP_AFTER_FIRST_MISMATCH_KEY,
+    linear_early_mismatch_metadata,
+    linear_early_stop_request_metadata,
+    linear_verify_stop_after_first_mismatch_enabled,
+)
 from specplatform.verification.generation import HttpGreedyGeneratorClient
 from specplatform.verification.http_client import (
     HttpLinearVerifierClient,
@@ -13,7 +47,32 @@ from specplatform.verification.http_client import (
     TransportProfile,
 )
 from specplatform.verification.linear import LinearVerifier
-from specplatform.verification.sampling import SamplingConfig, SamplingLinearVerifier, speculative_sampling_verify_request
+from specplatform.verification.payload import (
+    LINEAR_VERIFY_TRANSPORT_METADATA_KEYS,
+    compact_linear_response_payload,
+    compact_linear_result_timing_metadata,
+    compact_linear_verify_transport_metadata,
+)
+from specplatform.verification.request_builder import (
+    batch_id_for_proposals,
+    build_linear_batch_verify_request,
+    build_linear_verify_request,
+    build_tree_batch_verify_request,
+    build_tree_verify_request,
+    decoding_for_proposal,
+    proposal_eos_token_ids,
+    proposal_prefix_ids,
+)
+from specplatform.verification.result_adapter import linear_verification_result_from_response
+from specplatform.verification.sampling import (
+    SamplingConfig,
+    SamplingLinearVerifier,
+    sample_index_from_distribution,
+    sampling_config_from_metadata,
+    sampling_distribution_from_logits,
+    sampling_rng_for_key,
+    speculative_sampling_verify_request,
+)
 from specplatform.verification.schema import (
     BatchVerifyItem,
     BatchVerifyRequest,
@@ -26,28 +85,98 @@ from specplatform.verification.schema import (
     TreeVerifyRequest,
     TreeVerifyResponse,
 )
+from specplatform.verification.session import (
+    LINEAR_BATCH_SESSION_MAX_GROUP_SIZE_KEY,
+    LINEAR_VERIFY_BACKEND_KEY,
+    TARGET_LINEAR_BATCH_SESSION_MAX_GROUP_SIZE_KEY,
+    TARGET_LINEAR_VERIFY_BACKEND_KEY,
+    TARGET_SESSION_RUN_ID_KEY,
+    linear_target_session_request_metadata,
+    target_linear_batch_session_max_group_size,
+    target_linear_verify_backend,
+    target_session_run_id,
+)
 from specplatform.verification.tree import TreeVerifier
+from specplatform.verification.transport import EncodedVerifyRequest, JSON_CONTENT_TYPE, VerifyRequestTransport
 
 __all__ = [
     "BatchVerifyItem",
     "BatchVerifyRequest",
     "BatchVerifyResponse",
     "BatchVerifyResultItem",
+    "DEFAULT_BINARY_ENVELOPE_MAGIC",
+    "DEFAULT_BLOB_METADATA_KEY",
+    "EncodedVerifyRequest",
     "GreedyGenerateRequest",
     "GreedyGenerateResponse",
     "HttpGreedyGeneratorClient",
     "HttpLinearVerifierClient",
     "HttpLinearVerifierPoolClient",
     "HttpTreeVerifierClient",
+    "LINEAR_BATCH_SESSION_MAX_GROUP_SIZE_KEY",
+    "LINEAR_EARLY_MISMATCH_AT_KEY",
+    "LINEAR_EARLY_MISMATCH_RETURN_KEY",
+    "LINEAR_VERIFY_BACKEND_KEY",
+    "LINEAR_VERIFY_TRANSPORT_METADATA_KEYS",
+    "LINEAR_VERIFY_STOP_AFTER_FIRST_MISMATCH_KEY",
     "LinearVerifier",
     "LinearVerifyRequest",
     "LinearVerifyResponse",
+    "JSON_CONTENT_TYPE",
     "SamplingConfig",
     "SamplingLinearVerifier",
+    "TARGET_ONLY_BACKEND_ALIASES",
+    "TARGET_ONLY_BASELINE_KEY",
+    "TARGET_ONLY_GREEDY_LOOP_BASELINE",
+    "TARGET_ONLY_KV_DECODE_BASELINE",
+    "TARGET_ONLY_SAMPLING_BASELINE",
+    "TARGET_ONLY_SAMPLING_BASELINE_ALIASES",
+    "TARGET_LINEAR_BATCH_SESSION_MAX_GROUP_SIZE_KEY",
+    "TARGET_LINEAR_VERIFY_BACKEND_KEY",
+    "TARGET_SESSION_RUN_ID_KEY",
+    "apply_target_only_sampling_baseline_config",
+    "sample_index_from_distribution",
+    "sampling_config_from_metadata",
+    "sampling_distribution_from_logits",
+    "sampling_rng_for_key",
     "TreeVerifier",
     "TreeVerifyRequest",
     "TreeVerifyResponse",
     "TransportProfile",
     "VerifierBackend",
+    "VerifyRequestTransport",
+    "annotate_batch_chunk_results",
+    "array_from_blob",
+    "array_values_to_blob",
+    "batch_id_for_proposals",
+    "build_linear_batch_verify_request",
+    "build_linear_verify_request",
+    "build_tree_batch_verify_request",
+    "build_tree_verify_request",
+    "compact_linear_response_payload",
+    "compact_linear_result_timing_metadata",
+    "compact_linear_verify_transport_metadata",
+    "decoding_for_proposal",
+    "default_target_only_baseline",
+    "linear_early_mismatch_metadata",
+    "linear_early_stop_request_metadata",
+    "linear_target_session_request_metadata",
+    "linear_verification_result_from_response",
+    "linear_verify_stop_after_first_mismatch_enabled",
+    "method_names_require_target_only_sampling_baseline",
+    "normalize_target_only_baseline",
+    "pack_binary_envelope",
+    "proposal_eos_token_ids",
+    "proposal_prefix_ids",
+    "sampling_decoding_config",
     "speculative_sampling_verify_request",
+    "target_only_backend_aliases",
+    "target_only_backend_matches",
+    "target_only_sampling_baseline_enabled",
+    "target_only_sampling_request_metadata",
+    "target_linear_batch_session_max_group_size",
+    "target_linear_verify_backend",
+    "target_session_run_id",
+    "unpack_binary_envelope",
+    "verify_batch_with_chunking",
 ]

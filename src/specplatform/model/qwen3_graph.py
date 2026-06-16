@@ -8,9 +8,11 @@ honest fallback path: experiments can request `qwen3_graph` by default, while
 artifacts explicitly say whether graph execution was actually enabled.
 """
 
+from array import array
 from dataclasses import dataclass, field, replace
 import math
 import os
+import random
 import threading
 from time import perf_counter_ns
 from typing import Any
@@ -160,8 +162,29 @@ class Qwen3GraphCausalLMRunner(CausalLMRunner):
         """Use the graph path for a plain full-sequence forward."""
         if not request.input_ids:
             raise ValueError("Qwen3GraphCausalLMRunner.forward requires input_ids.")
+        metadata = dict(request.metadata or {})
+        if metadata.get("prefix_ids") is not None:
+            prefix_ids = [int(token_id) for token_id in list(metadata["prefix_ids"])]
+            draft_tokens = [int(token_id) for token_id in list(metadata.get("draft_tokens") or [])]
+            logits = self._verify_path_logits(prefix_ids=prefix_ids, draft_tokens=draft_tokens)
+            return ModelForwardOutput(
+                logits=logits[0].detach().float().cpu().tolist(),
+                metadata={
+                    "runner_id": self.runner_id,
+                    "forward_logits_layout": "path_from_prefix",
+                    "logit_position_offset": max(0, len(prefix_ids) - 1),
+                    "draft_token_count": len(draft_tokens),
+                },
+            )
         logits = self._verify_path_logits(prefix_ids=[int(request.input_ids[0])], draft_tokens=list(request.input_ids[1:]))
-        return ModelForwardOutput(logits=logits.detach().float().cpu().tolist(), metadata={"runner_id": self.runner_id})
+        return ModelForwardOutput(
+            logits=logits[0].detach().float().cpu().tolist(),
+            metadata={
+                "runner_id": self.runner_id,
+                "forward_logits_layout": "full_sequence_from_graph_path",
+                "logit_position_offset": 0,
+            },
+        )
 
     def next_token_logits(self, prefix_ids: list[int]) -> list[float]:
         if not prefix_ids:
@@ -181,6 +204,1261 @@ class Qwen3GraphCausalLMRunner(CausalLMRunner):
             TopKToken(token_id=int(token_id), logprob=float(logprob), rank=rank)
             for rank, (token_id, logprob) in enumerate(zip(indices.cpu().tolist(), values.cpu().tolist()))
         ]
+
+    def sampling_target_session_logits(
+        self,
+        *,
+        prefix_ids: list[int],
+        draft_tokens: list[int],
+        allow_bonus: bool,
+        request_id: str | None = None,
+        proposal_id: str | None = None,
+        decoding: dict[str, Any] | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Return target logits for classic sampling using a reusable KV session."""
+        del decoding
+        import torch
+
+        metadata = dict(metadata or {})
+        backend_mode = str(
+            metadata.get("sampling_target_verify_backend")
+            or metadata.get("linear_verify_backend")
+            or metadata.get("target_linear_verify_backend")
+            or "auto"
+        ).strip().lower()
+        if backend_mode in {"sequential", "next_token", "full", "full_prefill", "parallel_full_forward"}:
+            return None
+        if not prefix_ids:
+            raise ValueError("qwen3_graph sampling target session requires a non-empty prefix.")
+        draft_tokens = [int(token_id) for token_id in draft_tokens]
+        if len(draft_tokens) > int(self.max_graph_tokens):
+            raise Qwen3GraphBackendUnavailable(
+                f"qwen3_graph sampling verify token count {len(draft_tokens)} exceeds captured max {self.max_graph_tokens}"
+            )
+        if len(prefix_ids) + len(draft_tokens) + (1 if allow_bonus else 0) > int(self.max_len):
+            raise Qwen3GraphBackendUnavailable("qwen3_graph sampling target session length exceeds cache max")
+
+        with self._graph_lock:
+            self._clear_greedy_draft_cache()
+            cache_key = _linear_target_session_cache_key(
+                request_id=request_id or metadata.get("request_id"),
+                metadata=metadata,
+            )
+            prefix_ids = [int(token_id) for token_id in prefix_ids]
+            prefix_tuple = tuple(prefix_ids)
+            cached = self._target_linear_session_cache
+            cache_reused = (
+                cached is not None
+                and str(cached.get("cache_key")) == cache_key
+                and tuple(int(token_id) for token_id in cached.get("tokens") or ()) == prefix_tuple
+                and cached.get("next_logits") is not None
+            )
+            forward_events: list[dict[str, Any]] = []
+            if cache_reused:
+                next_logits = cached["next_logits"].detach().clone()
+                prefill_forwarded_token_count = 0
+                cache_reset_reason = None
+            else:
+                cache_reset_reason = "empty_cache"
+                if cached is not None and str(cached.get("cache_key")) != cache_key:
+                    cache_reset_reason = "cache_key_mismatch"
+                elif cached is not None:
+                    cache_reset_reason = "prefix_tokens_not_exact"
+                self._clear_target_linear_session_cache()
+                self.engine.reset()
+                input_ids = torch.tensor([prefix_ids], dtype=torch.long, device=self.device)
+                position_ids = torch.arange(len(prefix_ids), dtype=torch.long, device=self.device).unsqueeze(0)
+                cache_seq_indices = torch.arange(len(prefix_ids), dtype=torch.long, device=self.device)
+                attention_mask = _causal_allow_mask(
+                    torch,
+                    query_seq_indices=cache_seq_indices,
+                    max_len=self.max_len,
+                    dtype=self.model.dtype,
+                    device=self.device,
+                )
+                prefill_start_ns = perf_counter_ns()
+                prefix_logits = self.engine.prefill(
+                    input_ids=input_ids,
+                    position_ids=position_ids,
+                    batch_idx=0,
+                    cache_seq_indices=cache_seq_indices,
+                    attention_mask=attention_mask,
+                )
+                prefill_end_ns = perf_counter_ns()
+                next_logits = prefix_logits[0, -1].detach().clone()
+                prefill_forwarded_token_count = len(prefix_ids)
+                forward_events.append(
+                    {
+                        "kind": "sampling_target_session_prefill",
+                        "greedy_forward_kind": "qwen3_graph_sampling_target_session_prefill",
+                        "target_session_cache_key": cache_key,
+                        "prefix_len": len(prefix_ids),
+                        "token_id": int(prefix_ids[-1]),
+                        "start_ns": prefill_start_ns,
+                        "end_ns": prefill_end_ns,
+                        "duration_ms": _duration_ms(prefill_start_ns, prefill_end_ns),
+                        "sampling_target_session_verify": True,
+                        "explicit_kv_cache": True,
+                        "cuda_graph": False,
+                    }
+                )
+
+            speculative_tokens = list(prefix_ids)
+            step_logits: list[list[float]] = []
+            for index, draft_token in enumerate(draft_tokens):
+                step_logits.append(next_logits.detach().float().cpu().tolist())
+                next_logits, event = self._forward_greedy_cache_token(
+                    torch,
+                    token_id=int(draft_token),
+                    seq_index=len(speculative_tokens),
+                    event_index=len(forward_events),
+                    prefix_len=len(speculative_tokens),
+                )
+                event.update(
+                    {
+                        "kind": "sampling_target_session_draft_decode",
+                        "greedy_forward_kind": "qwen3_graph_sampling_target_session_draft_decode",
+                        "target_session_cache_key": cache_key,
+                        "sampling_target_session_verify": True,
+                        "graph_greedy_draft": False,
+                    }
+                )
+                forward_events.append(event)
+                speculative_tokens.append(int(draft_token))
+            bonus_logits = next_logits.detach().float().cpu().tolist() if allow_bonus else None
+            self._target_linear_session_cache = {
+                "cache_key": cache_key,
+                "tokens": tuple(speculative_tokens),
+                "next_logits": next_logits.detach().clone(),
+                "request_id": request_id or metadata.get("request_id"),
+            }
+
+            def commit(
+                *,
+                accepted_tokens: list[int],
+                correction_token: int | None,
+                bonus_token: int | None,
+                stop_reason: str,
+            ) -> dict[str, Any]:
+                target_tokens = [
+                    *prefix_ids,
+                    *[int(token_id) for token_id in accepted_tokens],
+                ]
+                if correction_token is not None:
+                    target_tokens.append(int(correction_token))
+                if bonus_token is not None:
+                    target_tokens.append(int(bonus_token))
+                return self._commit_sampling_target_session_tokens(
+                    torch,
+                    cache_key=cache_key,
+                    request_id=request_id or metadata.get("request_id"),
+                    proposal_id=proposal_id,
+                    target_tokens=target_tokens,
+                    stop_reason=stop_reason,
+                )
+
+            return {
+                "step_logits": step_logits,
+                "bonus_logits": bonus_logits,
+                "commit": commit,
+                "metadata": {
+                    "sampling_target_verify_backend": "target_session_qwen3_graph",
+                    "sampling_target_session_verify": True,
+                    "sampling_parallel_target_forward": False,
+                    "target_session_cache_key": cache_key,
+                    "target_session_cache_reused": cache_reused,
+                    "target_session_cache_token_count": len(speculative_tokens),
+                    "target_session_cache_reset_reason": cache_reset_reason,
+                    "graph_prefill_token_count": len(prefix_ids),
+                    "graph_prefill_forwarded_token_count": prefill_forwarded_token_count,
+                    "graph_verify_token_count": len(draft_tokens),
+                    "graph_output_token_count": len(step_logits) + (1 if bonus_logits is not None else 0),
+                    "target_forward_call_count": len(forward_events),
+                    "target_forward_events": forward_events,
+                    "linear_session_verify": True,
+                    "sampling_target_session_speculative_token_count": len(speculative_tokens),
+                    "explicit_kv_cache": True,
+                    "cuda_graph": True,
+                    "max_graph_tokens": self.max_graph_tokens,
+                },
+            }
+
+    def sampling_target_session_logits_batch(
+        self,
+        requests: list[dict[str, Any]],
+        *,
+        batch_id: str | None = None,
+        return_tensor_logits: bool = False,
+    ) -> list[dict[str, Any]] | None:
+        """Return target logits for multiple classic-sampling requests in one batch path."""
+        import torch
+
+        if not requests:
+            return []
+        if self.batch_engine is None:
+            return None
+        if len(requests) > int(self.max_graph_batch_size):
+            raise Qwen3GraphBackendUnavailable(
+                f"qwen3_graph sampling batch size {len(requests)} exceeds captured batch size {self.max_graph_batch_size}"
+            )
+        for raw_request in requests:
+            metadata = dict(raw_request.get("metadata") or {})
+            backend_mode = str(
+                metadata.get("sampling_target_verify_backend")
+                or metadata.get("linear_verify_backend")
+                or metadata.get("target_linear_verify_backend")
+                or "auto"
+            ).strip().lower()
+            if backend_mode in {"sequential", "next_token", "full", "full_prefill", "parallel_full_forward"}:
+                return None
+
+        seen_cache_keys: set[str] = set()
+        for raw_request in requests:
+            prefix_ids = [int(token_id) for token_id in list(raw_request.get("prefix_ids") or [])]
+            draft_tokens = [int(token_id) for token_id in list(raw_request.get("draft_tokens") or [])]
+            metadata = dict(raw_request.get("metadata") or {})
+            if not prefix_ids:
+                raise ValueError("qwen3_graph sampling batch session requires non-empty prefixes.")
+            if len(draft_tokens) > int(self.max_graph_tokens):
+                raise Qwen3GraphBackendUnavailable(
+                    f"qwen3_graph sampling verify token count {len(draft_tokens)} exceeds captured max {self.max_graph_tokens}"
+                )
+            if len(prefix_ids) + len(draft_tokens) + (1 if bool(raw_request.get("allow_bonus", True)) else 0) > int(
+                self.max_len
+            ):
+                raise Qwen3GraphBackendUnavailable("qwen3_graph sampling batch session length exceeds cache max")
+            cache_key = _linear_target_session_cache_key(
+                request_id=raw_request.get("request_id") or metadata.get("request_id"),
+                metadata=metadata,
+            )
+            if cache_key in seen_cache_keys:
+                raise Qwen3GraphBackendUnavailable(
+                    "qwen3_graph sampling batch session requires at most one proposal per target session"
+                )
+            seen_cache_keys.add(cache_key)
+
+        max_group_size, max_group_size_source = _linear_batch_session_max_group_size(
+            [
+                LinearForwardInput(
+                    prefix_ids=[int(token_id) for token_id in list(raw_request.get("prefix_ids") or [])],
+                    draft_tokens=[int(token_id) for token_id in list(raw_request.get("draft_tokens") or [])],
+                    allow_bonus=bool(raw_request.get("allow_bonus", True)),
+                    metadata=dict(raw_request.get("metadata") or {}),
+                )
+                for raw_request in requests
+            ]
+        )
+
+        with self._graph_lock:
+            self._clear_greedy_draft_cache()
+            cache = self._target_linear_batch_session_cache
+            if cache is None:
+                cache = {"sessions": {}, "row_keys": {}, "next_use": 0}
+                self._target_linear_batch_session_cache = cache
+            sessions: dict[str, dict[str, Any]] = cache.setdefault("sessions", {})
+            row_keys: dict[int, str] = cache.setdefault("row_keys", {})
+            active_keys = set(seen_cache_keys)
+            dtype = self.model.dtype
+            device = self.device
+            pad_token_id = _pad_token_id(self.tokenizer, self.model)
+            shared_forward_id = f"sampling_target_batch_session_qwen3_graph:{perf_counter_ns()}:{len(requests)}"
+            states: list[dict[str, Any]] = []
+            decode_group_sizes: list[int] = []
+            decode_group_seq_indices: list[int] = []
+            decode_group_durations_ms: list[float] = []
+
+            for index, raw_request in enumerate(requests):
+                prefix_ids = [int(token_id) for token_id in list(raw_request.get("prefix_ids") or [])]
+                draft_tokens = [int(token_id) for token_id in list(raw_request.get("draft_tokens") or [])]
+                metadata = dict(raw_request.get("metadata") or {})
+                request_id = raw_request.get("request_id") or metadata.get("request_id")
+                cache_key = _linear_target_session_cache_key(
+                    request_id=request_id,
+                    metadata=metadata,
+                )
+                prefix_tuple = tuple(prefix_ids)
+                cached = sessions.get(cache_key)
+                cache_reused = (
+                    cached is not None
+                    and tuple(int(token_id) for token_id in cached.get("tokens") or ()) == prefix_tuple
+                    and cached.get("next_logits") is not None
+                    and cached.get("row_index") is not None
+                )
+                forward_events: list[dict[str, Any]] = []
+                if cache_reused:
+                    row_index = int(cached["row_index"])
+                    next_logits = cached["next_logits"].detach().clone()
+                    prefill_forwarded_token_count = 0
+                    cache_reset_reason = None
+                else:
+                    cache_reset_reason = "empty_cache"
+                    if cached is not None:
+                        cache_reset_reason = "prefix_tokens_not_exact"
+                        row_index = int(cached["row_index"])
+                    else:
+                        row_index = self._allocate_target_linear_batch_row(
+                            torch,
+                            sessions=sessions,
+                            row_keys=row_keys,
+                            active_keys=active_keys,
+                        )
+                    self._clear_target_linear_batch_row(torch, row_index)
+                    input_ids = torch.tensor([prefix_ids], dtype=torch.long, device=device)
+                    position_ids = torch.arange(len(prefix_ids), dtype=torch.long, device=device).unsqueeze(0)
+                    cache_seq_indices = torch.arange(len(prefix_ids), dtype=torch.long, device=device)
+                    attention_mask = _causal_allow_mask(
+                        torch,
+                        query_seq_indices=cache_seq_indices,
+                        max_len=self.max_len,
+                        dtype=dtype,
+                        device=device,
+                    )
+                    prefill_start_ns = perf_counter_ns()
+                    prefix_logits = self.batch_engine.prefill(
+                        input_ids=input_ids,
+                        position_ids=position_ids,
+                        batch_idx=row_index,
+                        cache_seq_indices=cache_seq_indices,
+                        attention_mask=attention_mask,
+                    )
+                    prefill_end_ns = perf_counter_ns()
+                    next_logits = prefix_logits[0, -1].detach().clone()
+                    prefill_forwarded_token_count = len(prefix_ids)
+                    sessions[cache_key] = {
+                        "cache_key": cache_key,
+                        "row_index": row_index,
+                        "tokens": prefix_tuple,
+                        "next_logits": next_logits.detach().clone(),
+                        "request_id": request_id,
+                        "last_use": int(cache.get("next_use", 0)),
+                    }
+                    row_keys[int(row_index)] = cache_key
+                    forward_events.append(
+                        {
+                            "kind": "sampling_target_batch_session_prefill",
+                            "greedy_forward_kind": "qwen3_graph_sampling_target_batch_session_prefill",
+                            "target_session_cache_key": cache_key,
+                            "target_session_row_index": int(row_index),
+                            "prefix_len": len(prefix_ids),
+                            "token_id": int(prefix_ids[-1]),
+                            "start_ns": prefill_start_ns,
+                            "end_ns": prefill_end_ns,
+                            "duration_ms": _duration_ms(prefill_start_ns, prefill_end_ns),
+                            "sampling_target_session_verify": True,
+                            "sampling_target_session_batch_verify": True,
+                            "explicit_kv_cache": True,
+                            "cuda_graph": False,
+                        }
+                    )
+                states.append(
+                    {
+                        "request_index": index,
+                        "request_id": request_id,
+                        "proposal_id": raw_request.get("proposal_id") or metadata.get("proposal_id"),
+                        "cache_key": cache_key,
+                        "row_index": int(row_index),
+                        "prefix_ids": prefix_ids,
+                        "draft_tokens": draft_tokens,
+                        "allow_bonus": bool(raw_request.get("allow_bonus", True)),
+                        "speculative_tokens": list(prefix_ids),
+                        "next_logits": next_logits.detach().clone(),
+                        "step_logits": [],
+                        "bonus_logits": None,
+                        "cache_reused": bool(cache_reused),
+                        "cache_reset_reason": cache_reset_reason,
+                        "prefill_forwarded_token_count": prefill_forwarded_token_count,
+                        "forward_events": forward_events,
+                    }
+                )
+
+            def run_session_decode(feed_specs: list[dict[str, Any]]) -> None:
+                if not feed_specs:
+                    return
+                grouped_specs: dict[int, list[dict[str, Any]]] = {}
+                for spec in feed_specs:
+                    grouped_specs.setdefault(int(spec["seq_index"]), []).append(spec)
+                for seq_index in sorted(grouped_specs):
+                    seq_specs = grouped_specs[seq_index]
+                    if max_group_size <= 0:
+                        run_session_decode_group(seq_specs)
+                        continue
+                    for chunk_start in range(0, len(seq_specs), max_group_size):
+                        run_session_decode_group(seq_specs[chunk_start : chunk_start + max_group_size])
+
+            def run_session_decode_group(feed_specs: list[dict[str, Any]]) -> None:
+                forward_batch_size = len(feed_specs)
+                input_ids = torch.full((forward_batch_size, 1), pad_token_id, dtype=torch.long, device=device)
+                position_ids = torch.zeros((forward_batch_size, 1), dtype=torch.long, device=device)
+                cache_seq_indices = torch.zeros((forward_batch_size, 1), dtype=torch.long, device=device)
+                row_indices = torch.empty((forward_batch_size,), dtype=torch.long, device=device)
+                attention_mask = torch.zeros((forward_batch_size, 1, 1, self.max_len), dtype=dtype, device=device)
+                for local_index, spec in enumerate(feed_specs):
+                    row_index = int(spec["row_index"])
+                    seq_index = int(spec["seq_index"])
+                    if seq_index >= int(self.max_len):
+                        raise Qwen3GraphBackendUnavailable("qwen3_graph sampling batch session exceeded cache max")
+                    row_indices[local_index] = row_index
+                    input_ids[local_index, 0] = int(spec["token_id"])
+                    position_ids[local_index, 0] = seq_index
+                    cache_seq_indices[local_index, 0] = seq_index
+                    attention_mask[local_index, 0, 0, : seq_index + 1] = 1
+                start_ns = perf_counter_ns()
+                logits = self.batch_engine.forward_rows(
+                    input_ids=input_ids,
+                    position_ids=position_ids,
+                    row_indices=row_indices,
+                    cache_seq_indices=cache_seq_indices,
+                    attention_mask=attention_mask,
+                )
+                end_ns = perf_counter_ns()
+                decode_group_sizes.append(int(forward_batch_size))
+                decode_group_seq_indices.append(int(feed_specs[0]["seq_index"]))
+                decode_group_durations_ms.append(_duration_ms(start_ns, end_ns))
+                step_forward_id = f"{shared_forward_id}:{start_ns}:{len(feed_specs)}"
+                for local_index, spec in enumerate(feed_specs):
+                    state = states[int(spec["state_index"])]
+                    row_index = int(spec["row_index"])
+                    token_id = int(spec["token_id"])
+                    state["next_logits"] = logits[local_index, 0].detach().clone()
+                    state["speculative_tokens"].append(token_id)
+                    cache["next_use"] = int(cache.get("next_use", 0)) + 1
+                    sessions[state["cache_key"]] = {
+                        "cache_key": state["cache_key"],
+                        "row_index": row_index,
+                        "tokens": tuple(int(token) for token in state["speculative_tokens"]),
+                        "next_logits": state["next_logits"].detach().clone(),
+                        "request_id": state["request_id"],
+                        "last_use": int(cache["next_use"]),
+                    }
+                    row_keys[int(row_index)] = state["cache_key"]
+                    state["forward_events"].append(
+                        {
+                            "kind": str(spec["kind"]),
+                            "greedy_forward_kind": str(spec["greedy_forward_kind"]),
+                            "target_session_cache_key": state["cache_key"],
+                            "target_session_row_index": row_index,
+                            "prefix_len": int(spec["seq_index"]),
+                            "token_id": token_id,
+                            "start_ns": start_ns,
+                            "end_ns": end_ns,
+                            "duration_ms": _duration_ms(start_ns, end_ns),
+                            "shared_forward_id": step_forward_id,
+                            "active_batch_size": len(feed_specs),
+                            "graph_batch_size": forward_batch_size,
+                            "compact_batch_index": local_index,
+                            "length_group_seq_index": int(spec["seq_index"]),
+                            "sampling_target_session_verify": True,
+                            "sampling_target_session_batch_verify": True,
+                            "sampling_target_session_batch_group_size": int(forward_batch_size),
+                            "linear_batch_session_max_group_size": int(max_group_size),
+                            "linear_batch_session_max_group_size_source": max_group_size_source,
+                            "graph_greedy_draft": False,
+                            "explicit_kv_cache": True,
+                            "cuda_graph": False,
+                        }
+                    )
+
+            max_draft_len = max(len(state["draft_tokens"]) for state in states)
+            for step_index in range(max_draft_len):
+                feed_specs: list[dict[str, Any]] = []
+                for state_index, state in enumerate(states):
+                    if step_index >= len(state["draft_tokens"]):
+                        continue
+                    step_logits = state["next_logits"].detach().float()
+                    state["step_logits"].append(
+                        step_logits.clone() if return_tensor_logits else step_logits.cpu().tolist()
+                    )
+                    draft_token = int(state["draft_tokens"][step_index])
+                    feed_specs.append(
+                        {
+                            "state_index": state_index,
+                            "row_index": state["row_index"],
+                            "seq_index": len(state["speculative_tokens"]),
+                            "token_id": draft_token,
+                            "kind": "sampling_target_batch_session_draft_decode",
+                            "greedy_forward_kind": "qwen3_graph_sampling_target_batch_session_draft_decode",
+                        }
+                    )
+                run_session_decode(feed_specs)
+
+            for state in states:
+                if state["allow_bonus"]:
+                    bonus_logits = state["next_logits"].detach().float()
+                    state["bonus_logits"] = (
+                        bonus_logits.clone() if return_tensor_logits else bonus_logits.cpu().tolist()
+                    )
+
+            results: list[dict[str, Any]] = []
+            for state in states:
+                effective_decode_group_max = max(decode_group_sizes) if decode_group_sizes else 0
+                decode_group_count = len(decode_group_sizes)
+
+                def commit(
+                    *,
+                    accepted_tokens: list[int],
+                    correction_token: int | None,
+                    bonus_token: int | None,
+                    stop_reason: str,
+                    _cache_key: str = state["cache_key"],
+                    _row_index: int = int(state["row_index"]),
+                    _request_id: Any = state["request_id"],
+                    _proposal_id: Any = state["proposal_id"],
+                    _prefix_ids: list[int] = list(state["prefix_ids"]),
+                ) -> dict[str, Any]:
+                    target_tokens = [
+                        *_prefix_ids,
+                        *[int(token_id) for token_id in accepted_tokens],
+                    ]
+                    if correction_token is not None:
+                        target_tokens.append(int(correction_token))
+                    if bonus_token is not None:
+                        target_tokens.append(int(bonus_token))
+                    return self._commit_sampling_target_batch_session_tokens(
+                        torch,
+                        cache_key=_cache_key,
+                        row_index=_row_index,
+                        request_id=_request_id,
+                        proposal_id=_proposal_id,
+                        target_tokens=target_tokens,
+                        stop_reason=stop_reason,
+                    )
+
+                results.append(
+                    {
+                        "step_logits": list(state["step_logits"]),
+                        "bonus_logits": state["bonus_logits"],
+                        "commit": commit,
+                        "metadata": {
+                            "sampling_target_verify_backend": "target_session_batch_qwen3_graph",
+                            "sampling_target_session_verify": True,
+                            "sampling_target_session_batch_verify": True,
+                            "batch_index": int(state["request_index"]),
+                            "batch_size": len(requests),
+                            "active_batch_size": len(requests),
+                            "batch_id": batch_id,
+                            "shared_forward_id": shared_forward_id,
+                            "target_session_cache_key": state["cache_key"],
+                            "target_session_cache_reused": bool(state["cache_reused"]),
+                            "target_session_cache_row_index": int(state["row_index"]),
+                            "target_session_cache_token_count": len(state["speculative_tokens"]),
+                            "target_session_cache_reset_reason": state["cache_reset_reason"],
+                            "graph_prefill_token_count": len(state["prefix_ids"]),
+                            "graph_prefill_forwarded_token_count": int(state["prefill_forwarded_token_count"]),
+                            "graph_verify_token_count": len(state["draft_tokens"]),
+                            "graph_output_token_count": len(state["step_logits"])
+                            + (1 if state["bonus_logits"] is not None else 0),
+                            "target_forward_call_count": len(state["forward_events"]),
+                            "target_forward_events": [dict(event) for event in state["forward_events"]],
+                            "linear_batch_session_max_group_size": int(max_group_size),
+                            "linear_batch_session_max_group_size_source": max_group_size_source,
+                            "linear_batch_session_decode_group_count": int(decode_group_count),
+                            "linear_batch_session_decode_group_sizes": list(decode_group_sizes),
+                            "linear_batch_session_decode_group_seq_indices": list(decode_group_seq_indices),
+                            "linear_batch_session_decode_group_durations_ms": list(decode_group_durations_ms),
+                            "linear_batch_session_effective_decode_group_max_size": int(effective_decode_group_max),
+                            "linear_batch_session_decode_group_split_count": int(
+                                max(0, decode_group_count - len({int(value) for value in decode_group_seq_indices}))
+                            ),
+                            "explicit_kv_cache": True,
+                            "cuda_graph": False,
+                            "max_graph_tokens": self.max_graph_tokens,
+                            "max_graph_batch_size": self.max_graph_batch_size,
+                        },
+                    }
+                )
+            return results
+
+    def sampling_target_session_verify_batch(
+        self,
+        requests: list[dict[str, Any]],
+        *,
+        batch_id: str | None = None,
+    ) -> list[dict[str, Any]] | None:
+        """Verify classic sampling requests in the graph backend tensor path.
+
+        This keeps the official speculative-sampling formula unchanged.  The
+        optimization is only representation: target p stays as torch tensors,
+        sparse q stays sparse, and only scalar decisions/tokens cross back to
+        Python.
+        """
+        import torch
+
+        from specplatform.verification.sampling import sampling_config_from_metadata, sampling_rng_for_key
+
+        if not requests:
+            return []
+        prepared: list[dict[str, Any]] = []
+        configs: list[Any] = []
+        for raw_request in requests:
+            metadata = dict(raw_request.get("metadata") or {})
+            if not _qwen3_sampling_has_sparse_q(metadata):
+                return None
+            decoding = {**dict(metadata.get("decoding") or {}), **dict(raw_request.get("decoding") or {})}
+            config = sampling_config_from_metadata({**metadata, "decoding": decoding})
+            prepared.append({**dict(raw_request), "metadata": metadata, "decoding": config.to_dict()})
+            configs.append(config)
+
+        lazy_results = self._sampling_target_session_verify_batch_lazy(
+            prepared,
+            configs,
+            batch_id=batch_id,
+        )
+        if lazy_results is not None:
+            return lazy_results
+
+        target_results = self.sampling_target_session_logits_batch(
+            prepared,
+            batch_id=batch_id,
+            return_tensor_logits=True,
+        )
+        if target_results is None:
+            return None
+        if len(target_results) != len(prepared):
+            raise ValueError("qwen3_graph tensor-native sampling verify returned a different batch size.")
+
+        responses: list[dict[str, Any]] = []
+        for raw_request, config, target_result in zip(prepared, configs, target_results):
+            rng = sampling_rng_for_key(config, raw_request.get("request_id"), raw_request.get("proposal_id"))
+            responses.append(
+                _qwen3_sampling_verify_tensor_result(
+                    torch,
+                    raw_request=raw_request,
+                    config=config,
+                    target_result=target_result,
+                    rng=rng,
+                )
+            )
+        return responses
+
+    def _sampling_target_session_verify_batch_lazy(
+        self,
+        requests: list[dict[str, Any]],
+        configs: list[Any],
+        *,
+        batch_id: str | None = None,
+    ) -> list[dict[str, Any]] | None:
+        """Exact classic sampling verify that stops forwarding a request after rejection."""
+        import torch
+
+        from specplatform.verification.sampling import sampling_rng_for_key
+
+        if not requests:
+            return []
+        if self.batch_engine is None:
+            return None
+        if len(requests) > int(self.max_graph_batch_size):
+            raise Qwen3GraphBackendUnavailable(
+                f"qwen3_graph sampling batch size {len(requests)} exceeds captured batch size {self.max_graph_batch_size}"
+            )
+        if len(requests) != len(configs):
+            raise ValueError("sampling lazy verify requires one config per request.")
+
+        linear_inputs: list[LinearForwardInput] = []
+        seen_cache_keys: set[str] = set()
+        for raw_request in requests:
+            metadata = dict(raw_request.get("metadata") or {})
+            backend_mode = str(
+                metadata.get("sampling_target_verify_backend")
+                or metadata.get("linear_verify_backend")
+                or metadata.get("target_linear_verify_backend")
+                or "auto"
+            ).strip().lower()
+            if backend_mode in {"sequential", "next_token", "full", "full_prefill", "parallel_full_forward"}:
+                return None
+            prefix_ids = [int(token_id) for token_id in list(raw_request.get("prefix_ids") or [])]
+            draft_tokens = [int(token_id) for token_id in list(raw_request.get("draft_tokens") or [])]
+            if not prefix_ids:
+                raise ValueError("qwen3_graph sampling lazy batch session requires non-empty prefixes.")
+            if len(draft_tokens) > int(self.max_graph_tokens):
+                raise Qwen3GraphBackendUnavailable(
+                    f"qwen3_graph sampling verify token count {len(draft_tokens)} exceeds captured max {self.max_graph_tokens}"
+                )
+            if len(prefix_ids) + len(draft_tokens) + (1 if bool(raw_request.get("allow_bonus", True)) else 0) > int(
+                self.max_len
+            ):
+                raise Qwen3GraphBackendUnavailable("qwen3_graph sampling lazy batch session length exceeds cache max")
+            cache_key = _linear_target_session_cache_key(
+                request_id=raw_request.get("request_id") or metadata.get("request_id"),
+                metadata=metadata,
+            )
+            if cache_key in seen_cache_keys:
+                raise Qwen3GraphBackendUnavailable(
+                    "qwen3_graph sampling lazy batch session requires at most one proposal per target session"
+                )
+            seen_cache_keys.add(cache_key)
+            linear_inputs.append(
+                LinearForwardInput(
+                    prefix_ids=prefix_ids,
+                    draft_tokens=draft_tokens,
+                    allow_bonus=bool(raw_request.get("allow_bonus", True)),
+                    metadata=metadata,
+                )
+            )
+
+        max_group_size, max_group_size_source = _linear_batch_session_max_group_size(linear_inputs)
+        start_ns = perf_counter_ns()
+        with self._graph_lock:
+            self._clear_greedy_draft_cache()
+            cache = self._target_linear_batch_session_cache
+            if cache is None:
+                cache = {"sessions": {}, "row_keys": {}, "next_use": 0}
+                self._target_linear_batch_session_cache = cache
+            sessions: dict[str, dict[str, Any]] = cache.setdefault("sessions", {})
+            row_keys: dict[int, str] = cache.setdefault("row_keys", {})
+            active_keys = set(seen_cache_keys)
+            dtype = self.model.dtype
+            device = self.device
+            pad_token_id = _pad_token_id(self.tokenizer, self.model)
+            shared_forward_id = f"sampling_target_lazy_batch_session_qwen3_graph:{perf_counter_ns()}:{len(requests)}"
+            states: list[dict[str, Any]] = []
+            decode_group_sizes: list[int] = []
+            decode_group_seq_indices: list[int] = []
+            decode_group_durations_ms: list[float] = []
+
+            for index, (raw_request, config) in enumerate(zip(requests, configs)):
+                prefix_ids = [int(token_id) for token_id in list(raw_request.get("prefix_ids") or [])]
+                draft_tokens = [int(token_id) for token_id in list(raw_request.get("draft_tokens") or [])]
+                metadata = dict(raw_request.get("metadata") or {})
+                request_id = raw_request.get("request_id") or metadata.get("request_id")
+                proposal_id = raw_request.get("proposal_id") or metadata.get("proposal_id")
+                cache_key = _linear_target_session_cache_key(request_id=request_id, metadata=metadata)
+                prefix_tuple = tuple(prefix_ids)
+                cached = sessions.get(cache_key)
+                cache_reused = (
+                    cached is not None
+                    and tuple(int(token_id) for token_id in cached.get("tokens") or ()) == prefix_tuple
+                    and cached.get("next_logits") is not None
+                    and cached.get("row_index") is not None
+                )
+                forward_events: list[dict[str, Any]] = []
+                if cache_reused:
+                    row_index = int(cached["row_index"])
+                    next_logits = cached["next_logits"].detach().clone()
+                    prefill_forwarded_token_count = 0
+                    cache_reset_reason = None
+                else:
+                    cache_reset_reason = "empty_cache"
+                    if cached is not None:
+                        cache_reset_reason = "prefix_tokens_not_exact"
+                        row_index = int(cached["row_index"])
+                    else:
+                        row_index = self._allocate_target_linear_batch_row(
+                            torch,
+                            sessions=sessions,
+                            row_keys=row_keys,
+                            active_keys=active_keys,
+                        )
+                    self._clear_target_linear_batch_row(torch, row_index)
+                    input_ids = torch.tensor([prefix_ids], dtype=torch.long, device=device)
+                    position_ids = torch.arange(len(prefix_ids), dtype=torch.long, device=device).unsqueeze(0)
+                    cache_seq_indices = torch.arange(len(prefix_ids), dtype=torch.long, device=device)
+                    attention_mask = _causal_allow_mask(
+                        torch,
+                        query_seq_indices=cache_seq_indices,
+                        max_len=self.max_len,
+                        dtype=dtype,
+                        device=device,
+                    )
+                    prefill_start_ns = perf_counter_ns()
+                    prefix_logits = self.batch_engine.prefill(
+                        input_ids=input_ids,
+                        position_ids=position_ids,
+                        batch_idx=row_index,
+                        cache_seq_indices=cache_seq_indices,
+                        attention_mask=attention_mask,
+                    )
+                    prefill_end_ns = perf_counter_ns()
+                    next_logits = prefix_logits[0, -1].detach().clone()
+                    prefill_forwarded_token_count = len(prefix_ids)
+                    sessions[cache_key] = {
+                        "cache_key": cache_key,
+                        "row_index": row_index,
+                        "tokens": prefix_tuple,
+                        "next_logits": next_logits.detach().clone(),
+                        "request_id": request_id,
+                        "last_use": int(cache.get("next_use", 0)),
+                    }
+                    row_keys[int(row_index)] = cache_key
+                    forward_events.append(
+                        {
+                            "kind": "sampling_target_lazy_batch_session_prefill",
+                            "greedy_forward_kind": "qwen3_graph_sampling_target_lazy_batch_session_prefill",
+                            "target_session_cache_key": cache_key,
+                            "target_session_row_index": int(row_index),
+                            "prefix_len": len(prefix_ids),
+                            "token_id": int(prefix_ids[-1]),
+                            "start_ns": prefill_start_ns,
+                            "end_ns": prefill_end_ns,
+                            "duration_ms": _duration_ms(prefill_start_ns, prefill_end_ns),
+                            "sampling_target_session_verify": True,
+                            "sampling_target_session_batch_verify": True,
+                            "sampling_target_lazy_exact_verify": True,
+                            "explicit_kv_cache": True,
+                            "cuda_graph": False,
+                        }
+                    )
+
+                q_step_tensors = _qwen3_sparse_q_step_tensor_cache(
+                    torch,
+                    metadata=metadata,
+                    step_count=len(draft_tokens),
+                    vocab_size=int(next_logits.numel()),
+                    device=next_logits.device,
+                )
+
+                states.append(
+                    {
+                        "request_index": index,
+                        "request_id": request_id,
+                        "proposal_id": proposal_id,
+                        "cache_key": cache_key,
+                        "row_index": int(row_index),
+                        "prefix_ids": prefix_ids,
+                        "draft_tokens": draft_tokens,
+                        "eos_token_ids": {int(token_id) for token_id in list(raw_request.get("eos_token_ids") or [])},
+                        "allow_bonus": bool(raw_request.get("allow_bonus", True)),
+                        "metadata": metadata,
+                        "config": config,
+                        "q_step_tensors_source": str(q_step_tensors.get("source") or "unknown"),
+                        "q_step_tensors": q_step_tensors,
+                        "speculative_tokens": list(prefix_ids),
+                        "next_logits": next_logits.detach().clone(),
+                        "accepted_tokens": [],
+                        "verified_tokens": [],
+                        "accepted_prefix_len": 0,
+                        "trace": [],
+                        "done": False,
+                        "response": None,
+                        "cache_reused": bool(cache_reused),
+                        "cache_reset_reason": cache_reset_reason,
+                        "prefill_forwarded_token_count": prefill_forwarded_token_count,
+                        "forward_events": forward_events,
+                    }
+                )
+
+            def run_session_decode(feed_specs: list[dict[str, Any]]) -> None:
+                if not feed_specs:
+                    return
+                grouped_specs: dict[int, list[dict[str, Any]]] = {}
+                for spec in feed_specs:
+                    grouped_specs.setdefault(int(spec["seq_index"]), []).append(spec)
+                for seq_index in sorted(grouped_specs):
+                    seq_specs = grouped_specs[seq_index]
+                    if max_group_size <= 0:
+                        run_session_decode_group(seq_specs)
+                        continue
+                    for chunk_start in range(0, len(seq_specs), max_group_size):
+                        run_session_decode_group(seq_specs[chunk_start : chunk_start + max_group_size])
+
+            def run_session_decode_group(feed_specs: list[dict[str, Any]]) -> None:
+                forward_batch_size = len(feed_specs)
+                input_ids = torch.full((forward_batch_size, 1), pad_token_id, dtype=torch.long, device=device)
+                position_ids = torch.zeros((forward_batch_size, 1), dtype=torch.long, device=device)
+                cache_seq_indices = torch.zeros((forward_batch_size, 1), dtype=torch.long, device=device)
+                row_indices = torch.empty((forward_batch_size,), dtype=torch.long, device=device)
+                attention_mask = torch.zeros((forward_batch_size, 1, 1, self.max_len), dtype=dtype, device=device)
+                for local_index, spec in enumerate(feed_specs):
+                    row_index = int(spec["row_index"])
+                    seq_index = int(spec["seq_index"])
+                    if seq_index >= int(self.max_len):
+                        raise Qwen3GraphBackendUnavailable("qwen3_graph sampling lazy batch session exceeded cache max")
+                    row_indices[local_index] = row_index
+                    input_ids[local_index, 0] = int(spec["token_id"])
+                    position_ids[local_index, 0] = seq_index
+                    cache_seq_indices[local_index, 0] = seq_index
+                    attention_mask[local_index, 0, 0, : seq_index + 1] = 1
+                decode_start_ns = perf_counter_ns()
+                logits = self.batch_engine.forward_rows(
+                    input_ids=input_ids,
+                    position_ids=position_ids,
+                    row_indices=row_indices,
+                    cache_seq_indices=cache_seq_indices,
+                    attention_mask=attention_mask,
+                )
+                decode_end_ns = perf_counter_ns()
+                decode_group_sizes.append(int(forward_batch_size))
+                decode_group_seq_indices.append(int(feed_specs[0]["seq_index"]))
+                decode_group_durations_ms.append(_duration_ms(decode_start_ns, decode_end_ns))
+                step_forward_id = f"{shared_forward_id}:{decode_start_ns}:{len(feed_specs)}"
+                for local_index, spec in enumerate(feed_specs):
+                    state = states[int(spec["state_index"])]
+                    row_index = int(spec["row_index"])
+                    token_id = int(spec["token_id"])
+                    state["next_logits"] = logits[local_index, 0].detach().clone()
+                    state["speculative_tokens"].append(token_id)
+                    cache["next_use"] = int(cache.get("next_use", 0)) + 1
+                    sessions[state["cache_key"]] = {
+                        "cache_key": state["cache_key"],
+                        "row_index": row_index,
+                        "tokens": tuple(int(token) for token in state["speculative_tokens"]),
+                        "next_logits": state["next_logits"].detach().clone(),
+                        "request_id": state["request_id"],
+                        "last_use": int(cache["next_use"]),
+                    }
+                    row_keys[int(row_index)] = state["cache_key"]
+                    state["forward_events"].append(
+                        {
+                            "kind": str(spec["kind"]),
+                            "greedy_forward_kind": str(spec["greedy_forward_kind"]),
+                            "target_session_cache_key": state["cache_key"],
+                            "target_session_row_index": row_index,
+                            "prefix_len": int(spec["seq_index"]),
+                            "token_id": token_id,
+                            "start_ns": decode_start_ns,
+                            "end_ns": decode_end_ns,
+                            "duration_ms": _duration_ms(decode_start_ns, decode_end_ns),
+                            "shared_forward_id": step_forward_id,
+                            "active_batch_size": len(feed_specs),
+                            "graph_batch_size": forward_batch_size,
+                            "compact_batch_index": local_index,
+                            "length_group_seq_index": int(spec["seq_index"]),
+                            "sampling_target_session_verify": True,
+                            "sampling_target_session_batch_verify": True,
+                            "sampling_target_lazy_exact_verify": True,
+                            "sampling_target_session_batch_group_size": int(forward_batch_size),
+                            "linear_batch_session_max_group_size": int(max_group_size),
+                            "linear_batch_session_max_group_size_source": max_group_size_source,
+                            "graph_greedy_draft": False,
+                            "explicit_kv_cache": True,
+                            "cuda_graph": False,
+                        }
+                    )
+
+            def finish_state(
+                state: dict[str, Any],
+                *,
+                stop_reason: str,
+                correction_token: int | None = None,
+                bonus_token: int | None = None,
+                extra_metadata: dict[str, Any] | None = None,
+            ) -> None:
+                q_materialized_steps = [
+                    int(step_index)
+                    for step_index in list(state["q_step_tensors"].get("materialized_steps") or [])
+                ]
+                target_tokens = [
+                    *[int(token_id) for token_id in state["prefix_ids"]],
+                    *[int(token_id) for token_id in state["accepted_tokens"]],
+                ]
+                if correction_token is not None:
+                    target_tokens.append(int(correction_token))
+                if bonus_token is not None:
+                    target_tokens.append(int(bonus_token))
+                commit_metadata = dict(
+                    self._commit_sampling_target_batch_session_tokens(
+                        torch,
+                        cache_key=state["cache_key"],
+                        row_index=int(state["row_index"]),
+                        request_id=state["request_id"],
+                        proposal_id=state["proposal_id"],
+                        target_tokens=target_tokens,
+                        stop_reason=stop_reason,
+                    )
+                    or {}
+                )
+                commit_events = list(commit_metadata.get("sampling_target_session_commit_events") or [])
+                commit_forward_count = int(commit_metadata.get("sampling_target_session_commit_forward_count") or 0)
+                end_ns = perf_counter_ns()
+                response_metadata = {
+                    "decoding_mode": "sampling",
+                    "sampling_verifier": True,
+                    "sampling_correction": stop_reason == "sampling_rejected",
+                    "sampling_stop_reason": stop_reason,
+                    "single_run_token_match_required": False,
+                    "fixed_seed_reproducible": getattr(state["config"], "seed", None) is not None,
+                    "sampling_trace": [dict(item) for item in state["trace"]],
+                    "sampling_target_verify_backend": "target_session_batch_qwen3_graph",
+                    "sampling_target_session_verify": True,
+                    "sampling_target_session_batch_verify": True,
+                    "sampling_target_tensor_native_verify": True,
+                    "sampling_target_sparse_q_tensor_verify": True,
+                    "sampling_target_sparse_q_tensor_cached": True,
+                    "sampling_target_sparse_q_tensor_source": str(state.get("q_step_tensors_source") or "unknown"),
+                    "sampling_target_sparse_q_tensor_lazy_materialization": True,
+                    "sampling_target_sparse_q_tensor_materialized_steps": q_materialized_steps,
+                    "sampling_target_sparse_q_tensor_materialized_step_count": len(q_materialized_steps),
+                    "sampling_target_accept_scalar_sync_reduced": True,
+                    "sampling_target_accept_trace_scalar_probs_compacted": True,
+                    "sampling_target_sparse_residual_vectorized": True,
+                    "sampling_target_lazy_exact_verify": True,
+                    "sampling_target_sparse_p_tensor_verify": (
+                        getattr(state["config"], "top_k", None) is not None
+                        and int(getattr(state["config"], "top_k") or 0) > 0
+                    ),
+                    "sampling_target_lazy_skipped_draft_forwards": max(
+                        0,
+                        len(state["draft_tokens"]) - int(state["accepted_prefix_len"]),
+                    ),
+                    "batch_index": int(state["request_index"]),
+                    "batch_size": len(requests),
+                    "active_batch_size": len(requests),
+                    "batch_id": batch_id,
+                    "shared_forward_id": shared_forward_id,
+                    "target_session_cache_key": state["cache_key"],
+                    "target_session_cache_reused": bool(state["cache_reused"]),
+                    "target_session_cache_row_index": int(state["row_index"]),
+                    "target_session_cache_token_count": len(state["speculative_tokens"]),
+                    "target_session_cache_reset_reason": state["cache_reset_reason"],
+                    "graph_prefill_token_count": len(state["prefix_ids"]),
+                    "graph_prefill_forwarded_token_count": int(state["prefill_forwarded_token_count"]),
+                    "graph_verify_token_count": len(state["draft_tokens"]),
+                    "graph_output_token_count": int(state["accepted_prefix_len"])
+                    + (1 if correction_token is not None else 0)
+                    + (1 if bonus_token is not None else 0),
+                    "target_forward_call_count": len(state["forward_events"]) + commit_forward_count,
+                    "target_forward_events": [dict(event) for event in state["forward_events"]] + [
+                        dict(event) for event in commit_events
+                    ],
+                    "linear_batch_session_max_group_size": int(max_group_size),
+                    "linear_batch_session_max_group_size_source": max_group_size_source,
+                    "linear_batch_session_decode_group_count": len(decode_group_sizes),
+                    "linear_batch_session_decode_group_sizes": list(decode_group_sizes),
+                    "linear_batch_session_decode_group_seq_indices": list(decode_group_seq_indices),
+                    "linear_batch_session_decode_group_durations_ms": list(decode_group_durations_ms),
+                    "linear_batch_session_effective_decode_group_max_size": max(decode_group_sizes)
+                    if decode_group_sizes
+                    else 0,
+                    "linear_batch_session_decode_group_split_count": int(
+                        max(0, len(decode_group_sizes) - len({int(value) for value in decode_group_seq_indices}))
+                    ),
+                    "explicit_kv_cache": True,
+                    "cuda_graph": False,
+                    "max_graph_tokens": self.max_graph_tokens,
+                    "max_graph_batch_size": self.max_graph_batch_size,
+                    "sampling_target_session_commit": True,
+                    "sampling_target_session_commit_metadata": commit_metadata,
+                    **commit_metadata,
+                    **dict(extra_metadata or {}),
+                }
+                verified_tokens = [int(token_id) for token_id in state["verified_tokens"]]
+                timing_event_metadata = {
+                    key: response_metadata[key]
+                    for key in (
+                        "sampling_target_verify_backend",
+                        "sampling_target_session_verify",
+                        "sampling_target_session_batch_verify",
+                        "sampling_target_tensor_native_verify",
+                        "sampling_target_sparse_q_tensor_verify",
+                        "sampling_target_sparse_q_tensor_cached",
+                        "sampling_target_sparse_q_tensor_source",
+                        "sampling_target_sparse_q_tensor_lazy_materialization",
+                        "sampling_target_sparse_q_tensor_materialized_step_count",
+                        "sampling_target_sparse_q_tensor_materialized_steps",
+                        "sampling_target_accept_scalar_sync_reduced",
+                        "sampling_target_accept_trace_scalar_probs_compacted",
+                        "sampling_target_sparse_residual_vectorized",
+                        "sampling_target_lazy_exact_verify",
+                        "sampling_target_sparse_p_tensor_verify",
+                        "sampling_target_lazy_skipped_draft_forwards",
+                        "sampling_stop_reason",
+                        "sampling_correction",
+                        "sampling_rejected_at",
+                        "target_forward_call_count",
+                        "graph_prefill_forwarded_token_count",
+                        "graph_verify_token_count",
+                        "graph_output_token_count",
+                        "linear_batch_session_decode_group_count",
+                        "linear_batch_session_decode_group_sizes",
+                        "linear_batch_session_decode_group_seq_indices",
+                        "linear_batch_session_effective_decode_group_max_size",
+                        "linear_batch_session_decode_group_split_count",
+                        "linear_batch_session_max_group_size",
+                        "linear_batch_session_max_group_size_source",
+                        "shared_forward_id",
+                        "batch_id",
+                        "target_session_cache_reused",
+                        "target_session_cache_commit_kind",
+                        "sampling_target_session_commit_forward_count",
+                    )
+                    if key in response_metadata
+                }
+                timing_event_metadata["response_metadata_compacted"] = True
+                response_metadata = _qwen3_compact_sampling_response_metadata(response_metadata)
+                state["response"] = {
+                    "request_id": str(state["request_id"]),
+                    "proposal_id": str(state["proposal_id"]),
+                    "accepted_prefix_len": int(state["accepted_prefix_len"]),
+                    "verified_tokens": verified_tokens,
+                    "correction_token": None if correction_token is None else int(correction_token),
+                    "bonus_token": None if bonus_token is None else int(bonus_token),
+                    "decoding": state["config"].to_dict(),
+                    "metadata": response_metadata,
+                    "timing": {
+                        "target_forward_total_ms": _duration_ms(start_ns, end_ns),
+                        "target_forward_events": [
+                            {
+                                "kind": "linear_sampling_lazy_tensor_verify",
+                                "start_ns": start_ns,
+                                "end_ns": end_ns,
+                                "duration_ms": _duration_ms(start_ns, end_ns),
+                                "metadata": timing_event_metadata,
+                            }
+                        ],
+                    },
+                }
+                state["done"] = True
+
+            max_draft_len = max((len(state["draft_tokens"]) for state in states), default=0)
+            for step_index in range(max_draft_len):
+                feed_specs: list[dict[str, Any]] = []
+                for state_index, state in enumerate(states):
+                    if bool(state["done"]) or step_index >= len(state["draft_tokens"]):
+                        continue
+                    draft_token = int(state["draft_tokens"][step_index])
+                    sparse_target = _qwen3_sparse_target_distribution_from_logits(
+                        torch,
+                        state["next_logits"],
+                        state["config"],
+                    )
+                    if sparse_target is None:
+                        target_probs = _qwen3_sampling_distribution_from_logits(
+                            torch,
+                            state["next_logits"],
+                            state["config"],
+                        )
+                        target_indices = None
+                        target_values = None
+                        vocab_size = int(target_probs.numel())
+                    else:
+                        target_indices, target_values, vocab_size = sparse_target
+                        target_probs = None
+                    if draft_token < 0 or draft_token >= vocab_size:
+                        raise ValueError("draft token is outside target vocabulary range.")
+                    q_indices, q_values = _qwen3_sparse_q_tensors_for_step(
+                        torch,
+                        state["q_step_tensors"],
+                        step_index,
+                    )
+                    if int(vocab_size) != int(state["next_logits"].numel()):
+                        raise ValueError("target vocabulary size changed during sampling verification.")
+                    if target_indices is None or target_values is None:
+                        p_token_tensor = target_probs[draft_token].detach().float()
+                    else:
+                        p_token_tensor = _qwen3_sparse_token_prob_tensor(
+                            torch,
+                            target_indices,
+                            target_values,
+                            draft_token,
+                        )
+                    q_token_tensor = _qwen3_sparse_token_prob_tensor(torch, q_indices, q_values, draft_token)
+                    accept_probability_tensor = torch.clamp(
+                        p_token_tensor / torch.clamp(q_token_tensor, min=1.0e-45),
+                        max=1.0,
+                    )
+                    rng = state.setdefault("_sampling_rng", random.Random())
+                    if not state.get("_sampling_rng_initialized"):
+                        rng = sampling_rng_for_key(state["config"], state["request_id"], state["proposal_id"])
+                        state["_sampling_rng"] = rng
+                        state["_sampling_rng_initialized"] = True
+                    uniform = rng.random()
+                    accept_threshold = torch.tensor(
+                        float(uniform),
+                        dtype=accept_probability_tensor.dtype,
+                        device=accept_probability_tensor.device,
+                    )
+                    q_valid_tensor = q_token_tensor > 0.0
+                    accepted_tensor = accept_threshold <= accept_probability_tensor
+                    q_valid, accepted = [
+                        bool(value)
+                        for value in torch.stack([q_valid_tensor, accepted_tensor]).detach().cpu().tolist()
+                    ]
+                    if not q_valid:
+                        raise ValueError("draft distribution assigns zero probability to its emitted token.")
+                    state["trace"].append(
+                        {
+                            "step": step_index,
+                            "draft_token": int(draft_token),
+                            "uniform": float(uniform),
+                            "accepted": bool(accepted),
+                            "trace_scalar_probs_compacted": True,
+                        }
+                    )
+                    if not accepted:
+                        if target_indices is None or target_values is None:
+                            correction_probs = _qwen3_residual_distribution(torch, target_probs, q_indices, q_values)
+                            correction_token = _qwen3_sample_index_from_probs(torch, correction_probs, rng)
+                        else:
+                            residual_indices, residual_values = _qwen3_sparse_residual_distribution(
+                                torch,
+                                target_indices,
+                                target_values,
+                                q_indices,
+                                q_values,
+                            )
+                            correction_token = _qwen3_sample_index_from_sparse_probs(
+                                torch,
+                                residual_indices,
+                                residual_values,
+                                rng,
+                            )
+                        state["verified_tokens"].append(int(correction_token))
+                        finish_state(
+                            state,
+                            stop_reason="sampling_rejected",
+                            correction_token=int(correction_token),
+                            extra_metadata={
+                                "sampling_rejected_at": int(step_index),
+                                "sampling_correction_token": int(correction_token),
+                            },
+                        )
+                        continue
+
+                    state["accepted_prefix_len"] = int(state["accepted_prefix_len"]) + 1
+                    state["accepted_tokens"].append(int(draft_token))
+                    state["verified_tokens"].append(int(draft_token))
+                    if draft_token in state["eos_token_ids"]:
+                        finish_state(state, stop_reason="matched_eos")
+                        continue
+                    should_decode = step_index + 1 < len(state["draft_tokens"]) or bool(state["allow_bonus"])
+                    if not should_decode:
+                        finish_state(state, stop_reason="bonus_skipped")
+                        continue
+                    feed_specs.append(
+                        {
+                            "state_index": state_index,
+                            "row_index": state["row_index"],
+                            "seq_index": len(state["speculative_tokens"]),
+                            "token_id": draft_token,
+                            "kind": "sampling_target_lazy_batch_session_draft_decode",
+                            "greedy_forward_kind": "qwen3_graph_sampling_target_lazy_batch_session_draft_decode",
+                        }
+                    )
+                run_session_decode(feed_specs)
+
+            for state in states:
+                if bool(state["done"]):
+                    continue
+                if not bool(state["allow_bonus"]):
+                    finish_state(state, stop_reason="bonus_skipped")
+                    continue
+                rng = state.get("_sampling_rng")
+                if rng is None:
+                    rng = sampling_rng_for_key(state["config"], state["request_id"], state["proposal_id"])
+                    state["_sampling_rng"] = rng
+                sparse_bonus = _qwen3_sparse_target_distribution_from_logits(
+                    torch,
+                    state["next_logits"],
+                    state["config"],
+                )
+                if sparse_bonus is None:
+                    bonus_probs = _qwen3_sampling_distribution_from_logits(torch, state["next_logits"], state["config"])
+                    bonus_token = _qwen3_sample_index_from_probs(torch, bonus_probs, rng)
+                else:
+                    bonus_indices, bonus_values, _bonus_vocab_size = sparse_bonus
+                    bonus_token = _qwen3_sample_index_from_sparse_probs(torch, bonus_indices, bonus_values, rng)
+                state["verified_tokens"].append(int(bonus_token))
+                finish_state(
+                    state,
+                    stop_reason="all_accepted_bonus_sampled",
+                    bonus_token=int(bonus_token),
+                    extra_metadata={"sampling_bonus_token": int(bonus_token)},
+                )
+
+            responses = [state.get("response") for state in states]
+            if any(response is None for response in responses):
+                raise ValueError("qwen3_graph sampling lazy verify did not finish every request.")
+            return [dict(response) for response in responses]
 
     def generate_greedy_tokens_graph(
         self,
@@ -391,6 +1669,295 @@ class Qwen3GraphCausalLMRunner(CausalLMRunner):
                 self._greedy_draft_cache = {
                     "cache_key": cache_key,
                     "tokens": tuple([*prefill_tokens, *tokens]),
+                    "next_logits": next_logits.detach(),
+                    "request_id": request_id,
+                    "runner_id": runner_id,
+                }
+            else:
+                self._clear_greedy_draft_cache()
+            return {"tokens": tokens, "metadata": result_metadata}
+
+    def generate_sampled_tokens_graph(
+        self,
+        *,
+        prefix_ids: list[int],
+        max_tokens: int,
+        request_id: str | None = None,
+        proposal_id: str | None = None,
+        runner_id: str | None = None,
+        decoding: dict[str, Any] | None = None,
+        eos_token_ids: list[int] | None = None,
+        rng: Any | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Generate classic-spec sampled draft tokens with persistent KV decode.
+
+        This is still standard classic speculative decoding: each draft token is
+        sampled from q, and the sparse q support is returned for target-side
+        min(1, p / q) plus residual correction.  The optimization is only the
+        backend path: prefill the prefix once, then decode sampled draft tokens
+        through the explicit KV cache.
+        """
+        import torch
+
+        decoding = _normalize_sampling_decoding(decoding or {})
+        top_k = decoding.get("top_k")
+        if top_k is None or int(top_k) <= 0:
+            return None
+        with self._graph_lock:
+            if not prefix_ids:
+                raise ValueError("qwen3_graph sampled drafting requires a non-empty prefix.")
+            max_tokens = int(max_tokens)
+            runner_id = str(runner_id or self.runner_id)
+            base_metadata = dict(metadata or {})
+            if max_tokens <= 0:
+                return {
+                    "tokens": [],
+                    "metadata": {
+                        **base_metadata,
+                        "request_id": request_id,
+                        "proposal_id": proposal_id,
+                        "runner_id": runner_id,
+                        "graph_sampled_draft": True,
+                        "sampled_forward_kind": "qwen3_graph_persistent_sampling",
+                        "draft_sampling_stop_reason": "zero_budget",
+                        "draft_token_forward_events": [],
+                        "draft_token_probs": [],
+                        "draft_token_logprobs": [],
+                        "draft_sample_trace": [],
+                        "draft_distribution_format": "sparse_nonzero",
+                        "draft_distribution_vocab_size": 0,
+                        "draft_token_distribution_indices": [],
+                        "draft_token_distribution_values": [],
+                    },
+                }
+            if len(prefix_ids) + max_tokens > int(self.max_len):
+                raise Qwen3GraphBackendUnavailable(
+                    f"qwen3_graph sampled draft length {len(prefix_ids) + max_tokens} exceeds cache max {self.max_len}"
+                )
+
+            rng = rng or random.Random()
+            eos_set = {int(token_id) for token_id in list(eos_token_ids or [])}
+            cache_key = _greedy_draft_cache_key(request_id=request_id, runner_id=runner_id)
+            keep_debug_metadata = bool(base_metadata.get("keep_graph_sampled_draft_debug_metadata", False))
+            cache_reuse_enabled = not bool(base_metadata.get("disable_graph_sampled_kv_reuse", False))
+            eager_cache_seed = bool(base_metadata.get("eager_graph_sampled_cache_seed", False))
+            cached = self._greedy_draft_cache if cache_reuse_enabled else None
+            cache_reused = (
+                cached is not None
+                and str(cached.get("cache_key")) == cache_key
+                and tuple(int(token_id) for token_id in prefix_ids) == tuple(cached.get("tokens") or ())
+                and cached.get("next_logits") is not None
+            )
+            prefill_tokens = [int(token_id) for token_id in prefix_ids]
+            prefill_len = len(prefill_tokens)
+            if cache_reused:
+                forward_start_ns = perf_counter_ns()
+                forward_end_ns = forward_start_ns
+                next_logits = cached["next_logits"]
+            else:
+                self._clear_greedy_draft_cache()
+                self.engine.reset()
+                input_ids = torch.tensor([prefill_tokens], dtype=torch.long, device=self.device)
+                position_ids = torch.arange(prefill_len, dtype=torch.long, device=self.device).unsqueeze(0)
+                cache_seq_indices = torch.arange(prefill_len, dtype=torch.long, device=self.device)
+                attention_mask = _causal_allow_mask(
+                    torch,
+                    query_seq_indices=cache_seq_indices,
+                    max_len=self.max_len,
+                    dtype=self.model.dtype,
+                    device=self.device,
+                )
+                forward_start_ns = perf_counter_ns()
+                prefix_logits = self.engine.prefill(
+                    input_ids=input_ids,
+                    position_ids=position_ids,
+                    batch_idx=0,
+                    cache_seq_indices=cache_seq_indices,
+                    attention_mask=attention_mask,
+                )
+                forward_end_ns = perf_counter_ns()
+                next_logits = prefix_logits[0, -1]
+
+            tokens: list[int] = []
+            token_probs: list[float] | None = [] if keep_debug_metadata else None
+            token_logprobs: list[float] | None = [] if keep_debug_metadata else None
+            sample_trace: list[dict[str, Any]] | None = [] if keep_debug_metadata else None
+            sample_trace_token_ids: list[int] = []
+            distribution_step_lengths: list[int] = []
+            distribution_flat_indices = array("i")
+            distribution_flat_values = array("f")
+            token_forward_events: list[dict[str, Any]] = []
+            cache_forward_events: list[dict[str, Any]] = []
+            stop_reason = "max_tokens"
+            cache_seeded = False
+            vocab_size = int(next_logits.numel())
+
+            for index in range(max_tokens):
+                sample = _sample_sparse_topk_from_logits(
+                    torch,
+                    next_logits,
+                    decoding=decoding,
+                    rng=rng,
+                    include_debug=keep_debug_metadata,
+                )
+                token_id = int(sample["token_id"])
+                tokens.append(token_id)
+                distribution_step_lengths.append(len(sample["indices"]))
+                distribution_flat_indices.extend(sample["indices"])
+                distribution_flat_values.extend(sample["values"])
+                sample_trace_token_ids.append(token_id)
+                if keep_debug_metadata:
+                    assert token_probs is not None
+                    assert token_logprobs is not None
+                    assert sample_trace is not None
+                    token_prob = float(sample["token_prob"])
+                    token_probs.append(token_prob)
+                    token_logprobs.append(float(sample["token_logprob"]))
+                    sample_trace.append(
+                        {
+                            "step": index,
+                            "prefix_len": prefill_len + index,
+                            "token_id": token_id,
+                            "draft_prob": token_prob,
+                            "draft_logprob": float(sample["token_logprob"]),
+                            "uniform": float(sample["uniform"]),
+                        }
+                    )
+                token_forward_events.append(
+                    {
+                        "index": index,
+                        "prefix_len": prefill_len + index,
+                        "token_id": token_id,
+                        "start_ns": forward_start_ns,
+                        "end_ns": forward_end_ns,
+                        "duration_ms": _duration_ms(forward_start_ns, forward_end_ns),
+                        "sampled_forward_kind": "qwen3_graph_persistent_sampling",
+                        "graph_sampled_draft": True,
+                        "prefill_once": index == 0 and not cache_reused,
+                        "sampled_kv_cache_reused": bool(cache_reused and index == 0),
+                        "explicit_kv_cache": True,
+                        "cuda_graph": True,
+                    }
+                )
+                if token_id in eos_set:
+                    stop_reason = "draft_eos"
+                    break
+                if index + 1 >= max_tokens:
+                    if cache_reuse_enabled and eager_cache_seed:
+                        next_logits, cache_event = self._forward_greedy_cache_token(
+                            torch,
+                            token_id=token_id,
+                            seq_index=prefill_len + index,
+                            event_index=index,
+                            prefix_len=prefill_len + index,
+                        )
+                        cache_event.update(
+                            {
+                                "phase": "draft.graph_sampling_cache_seed",
+                                "sampled_forward_kind": "qwen3_graph_persistent_sampling_cache_seed",
+                                "graph_greedy_draft": False,
+                                "graph_sampled_draft": True,
+                            }
+                        )
+                        cache_forward_events.append(cache_event)
+                        cache_seeded = True
+                    break
+
+                (
+                    input_ids,
+                    position_ids,
+                    cache_batch_indices,
+                    cache_seq_indices,
+                    attention_mask,
+                ) = self._single_decode_tensors(
+                    torch,
+                    token_id=token_id,
+                    seq_index=prefill_len + index,
+                )
+                forward_start_ns = perf_counter_ns()
+                decode_logits = self.engine.forward(
+                    input_ids=input_ids,
+                    position_ids=position_ids,
+                    cache_batch_indices=cache_batch_indices,
+                    cache_seq_indices=cache_seq_indices,
+                    attention_mask=attention_mask,
+                )
+                forward_end_ns = perf_counter_ns()
+                next_logits = decode_logits[0, -1]
+
+            result_metadata = {
+                **base_metadata,
+                "request_id": request_id,
+                "proposal_id": proposal_id,
+                "runner_id": runner_id,
+                "graph_sampled_draft": True,
+                "sampled_forward_kind": "qwen3_graph_persistent_sampling",
+                "draft_token_forward_events": token_forward_events,
+                "draft_cache_forward_events": cache_forward_events,
+                "prefix_ids": list(prefix_ids),
+                "max_tokens": max_tokens,
+                "prefill_once": not cache_reused,
+                "sampled_kv_cache_reused": bool(cache_reused),
+                "sampled_kv_cache_seeded": bool(cache_seeded),
+                "sampled_kv_cache_key": cache_key,
+                "explicit_kv_cache": True,
+                "cuda_graph": True,
+                "decoding": dict(decoding),
+                "decoding_mode": "sampling",
+                "draft_sampling_stop_reason": stop_reason,
+                "draft_distribution_format": "sparse_flat_v1",
+                "draft_distribution_vocab_size": vocab_size,
+                "draft_distribution_step_lengths": distribution_step_lengths,
+                "draft_distribution_flat_indices": distribution_flat_indices,
+                "draft_distribution_flat_values": distribution_flat_values,
+                "draft_distribution_nonzero_count": len(distribution_flat_indices),
+                "classic_spec_draft_backend": "qwen3_graph_sampled_kv",
+                "classic_spec_draft_q_flat_metadata": True,
+            }
+            if keep_debug_metadata:
+                result_metadata.update(
+                    {
+                        "draft_token_probs": list(token_probs or []),
+                        "draft_token_logprobs": list(token_logprobs or []),
+                        "draft_sample_trace": list(sample_trace or []),
+                    }
+                )
+            else:
+                result_metadata.update(
+                    {
+                        "graph_sampled_draft_debug_metadata_compacted": True,
+                        "graph_sampled_draft_debug_avoided_debug_array_build": True,
+                        "graph_sampled_draft_debug_removed_keys": [
+                            "draft_sample_trace",
+                            "draft_token_probs",
+                            "draft_token_logprobs",
+                        ],
+                        "draft_sample_trace_compacted": True,
+                        "draft_sample_trace_count": len(sample_trace_token_ids),
+                        "draft_sample_trace_token_ids": sample_trace_token_ids,
+                        "draft_token_probs_compacted": True,
+                        "draft_token_prob_count": len(sample_trace_token_ids),
+                        "draft_token_logprobs_compacted": True,
+                        "draft_token_logprob_count": len(sample_trace_token_ids),
+                    }
+                )
+            cache_tokens = [*prefill_tokens, *tokens]
+            if cache_reuse_enabled and not cache_seeded:
+                cache_tokens = [*prefill_tokens, *tokens[:-1]]
+                result_metadata.update(
+                    {
+                        "sampled_kv_cache_lazy_seeded": True,
+                        "sampled_kv_cache_eager_seed_disabled": True,
+                        "sampled_kv_cache_token_count": len(cache_tokens),
+                    }
+                )
+            elif cache_reuse_enabled:
+                result_metadata["sampled_kv_cache_token_count"] = len(cache_tokens)
+            if cache_reuse_enabled:
+                self._greedy_draft_cache = {
+                    "cache_key": cache_key,
+                    "tokens": tuple(cache_tokens),
                     "next_logits": next_logits.detach(),
                     "request_id": request_id,
                     "runner_id": runner_id,
@@ -1824,7 +3391,10 @@ class Qwen3GraphCausalLMRunner(CausalLMRunner):
             if tuple(cached_tokens[: len(prefix_ids)]) != tuple(int(token_id) for token_id in prefix_ids):
                 self._clear_greedy_draft_cache()
                 return {"greedy_draft_accept_cache_commit": False, "reason": "prefix_tokens_mismatch"}
-            if len(cached_tokens) < len(proposal_tokens) or tuple(cached_tokens[: len(proposal_tokens)]) != proposal_tokens:
+            shared_proposal_cache_len = min(len(cached_tokens), len(proposal_tokens))
+            if tuple(cached_tokens[:shared_proposal_cache_len]) != tuple(
+                proposal_tokens[:shared_proposal_cache_len]
+            ):
                 return {
                     "greedy_draft_accept_cache_commit": False,
                     "reason": "proposal_tokens_mismatch",
@@ -3306,6 +4876,310 @@ class Qwen3GraphCausalLMRunner(CausalLMRunner):
                     )
                 )
             return outputs
+
+    def _commit_sampling_target_session_tokens(
+        self,
+        torch: Any,
+        *,
+        cache_key: str,
+        request_id: Any,
+        proposal_id: Any,
+        target_tokens: list[int],
+        stop_reason: str,
+    ) -> dict[str, Any]:
+        """Move the target session cache from speculative draft path to real output path."""
+        with self._graph_lock:
+            target_tokens = [int(token_id) for token_id in target_tokens]
+            if not target_tokens:
+                self._clear_target_linear_session_cache()
+                return {
+                    "target_session_cache_commit": False,
+                    "reason": "empty_target_tokens",
+                    "sampling_target_session_stop_reason": stop_reason,
+                }
+            cached = self._target_linear_session_cache
+            cached_tokens = tuple(int(token_id) for token_id in (cached or {}).get("tokens") or ())
+            cache_matches = (
+                cached is not None
+                and str(cached.get("cache_key")) == str(cache_key)
+                and cached.get("next_logits") is not None
+            )
+            commit_events: list[dict[str, Any]] = []
+            if cache_matches and cached_tokens == tuple(target_tokens):
+                return {
+                    "target_session_cache_commit": True,
+                    "target_session_cache_key": cache_key,
+                    "target_session_cache_token_count": len(target_tokens),
+                    "target_session_cache_commit_kind": "already_exact",
+                    "sampling_target_session_stop_reason": stop_reason,
+                    "sampling_target_session_commit_forward_count": 0,
+                    "sampling_target_session_commit_events": [],
+                }
+            if (
+                cache_matches
+                and len(target_tokens) == len(cached_tokens) + 1
+                and tuple(target_tokens[:-1]) == cached_tokens
+            ):
+                next_logits, event = self._forward_greedy_cache_token(
+                    torch,
+                    token_id=int(target_tokens[-1]),
+                    seq_index=len(cached_tokens),
+                    event_index=0,
+                    prefix_len=len(cached_tokens),
+                )
+                event.update(
+                    {
+                        "kind": "sampling_target_session_commit_decode",
+                        "greedy_forward_kind": "qwen3_graph_sampling_target_session_commit_decode",
+                        "target_session_cache_key": cache_key,
+                        "sampling_target_session_verify": True,
+                        "graph_greedy_draft": False,
+                    }
+                )
+                commit_events.append(event)
+                self._target_linear_session_cache = {
+                    "cache_key": cache_key,
+                    "tokens": tuple(target_tokens),
+                    "next_logits": next_logits.detach().clone(),
+                    "request_id": request_id,
+                }
+                return {
+                    "target_session_cache_commit": True,
+                    "target_session_cache_key": cache_key,
+                    "target_session_cache_token_count": len(target_tokens),
+                    "target_session_cache_commit_kind": "append_one",
+                    "sampling_target_session_stop_reason": stop_reason,
+                    "sampling_target_session_commit_forward_count": len(commit_events),
+                    "sampling_target_session_commit_events": commit_events,
+                }
+
+            self._clear_target_linear_session_cache()
+            self.engine.reset()
+            input_ids = torch.tensor([target_tokens], dtype=torch.long, device=self.device)
+            position_ids = torch.arange(len(target_tokens), dtype=torch.long, device=self.device).unsqueeze(0)
+            cache_seq_indices = torch.arange(len(target_tokens), dtype=torch.long, device=self.device)
+            attention_mask = _causal_allow_mask(
+                torch,
+                query_seq_indices=cache_seq_indices,
+                max_len=self.max_len,
+                dtype=self.model.dtype,
+                device=self.device,
+            )
+            start_ns = perf_counter_ns()
+            logits = self.engine.prefill(
+                input_ids=input_ids,
+                position_ids=position_ids,
+                batch_idx=0,
+                cache_seq_indices=cache_seq_indices,
+                attention_mask=attention_mask,
+            )
+            end_ns = perf_counter_ns()
+            commit_events.append(
+                {
+                    "kind": "sampling_target_session_commit_rebuild",
+                    "greedy_forward_kind": "qwen3_graph_sampling_target_session_commit_rebuild",
+                    "target_session_cache_key": cache_key,
+                    "prefix_len": len(target_tokens),
+                    "token_id": int(target_tokens[-1]),
+                    "start_ns": start_ns,
+                    "end_ns": end_ns,
+                    "duration_ms": _duration_ms(start_ns, end_ns),
+                    "sampling_target_session_verify": True,
+                    "graph_greedy_draft": False,
+                    "explicit_kv_cache": True,
+                    "cuda_graph": False,
+                }
+            )
+            self._target_linear_session_cache = {
+                "cache_key": cache_key,
+                "tokens": tuple(target_tokens),
+                "next_logits": logits[0, -1].detach().clone(),
+                "request_id": request_id,
+            }
+            return {
+                "target_session_cache_commit": True,
+                "target_session_cache_key": cache_key,
+                "target_session_cache_token_count": len(target_tokens),
+                "target_session_cache_commit_kind": "rebuild_actual_path",
+                "proposal_id": proposal_id,
+                "sampling_target_session_stop_reason": stop_reason,
+                "sampling_target_session_commit_forward_count": len(commit_events),
+                "sampling_target_session_commit_events": commit_events,
+            }
+
+    def _commit_sampling_target_batch_session_tokens(
+        self,
+        torch: Any,
+        *,
+        cache_key: str,
+        row_index: int,
+        request_id: Any,
+        proposal_id: Any,
+        target_tokens: list[int],
+        stop_reason: str,
+    ) -> dict[str, Any]:
+        """Commit a batch-session row to the actual sampled output path."""
+        with self._graph_lock:
+            if self.batch_engine is None:
+                self._clear_target_linear_batch_session_cache()
+                return {
+                    "target_session_cache_commit": False,
+                    "reason": "missing_batch_engine",
+                    "sampling_target_session_stop_reason": stop_reason,
+                }
+            target_tokens = [int(token_id) for token_id in target_tokens]
+            if not target_tokens:
+                return {
+                    "target_session_cache_commit": False,
+                    "reason": "empty_target_tokens",
+                    "sampling_target_session_stop_reason": stop_reason,
+                }
+            cache = self._target_linear_batch_session_cache
+            if cache is None:
+                cache = {"sessions": {}, "row_keys": {}, "next_use": 0}
+                self._target_linear_batch_session_cache = cache
+            sessions: dict[str, dict[str, Any]] = cache.setdefault("sessions", {})
+            row_keys: dict[int, str] = cache.setdefault("row_keys", {})
+            cached = sessions.get(cache_key)
+            cached_tokens = tuple(int(token_id) for token_id in (cached or {}).get("tokens") or ())
+            cached_row_index = int((cached or {}).get("row_index", row_index))
+            cache_matches = (
+                cached is not None
+                and int(cached_row_index) == int(row_index)
+                and cached.get("next_logits") is not None
+            )
+            commit_events: list[dict[str, Any]] = []
+            if cache_matches and cached_tokens == tuple(target_tokens):
+                cache["next_use"] = int(cache.get("next_use", 0)) + 1
+                cached["last_use"] = int(cache["next_use"])
+                return {
+                    "target_session_cache_commit": True,
+                    "target_session_cache_key": cache_key,
+                    "target_session_cache_row_index": int(row_index),
+                    "target_session_cache_token_count": len(target_tokens),
+                    "target_session_cache_commit_kind": "already_exact",
+                    "sampling_target_session_stop_reason": stop_reason,
+                    "sampling_target_session_commit_forward_count": 0,
+                    "sampling_target_session_commit_events": [],
+                }
+            if (
+                cache_matches
+                and len(target_tokens) == len(cached_tokens) + 1
+                and tuple(target_tokens[:-1]) == cached_tokens
+            ):
+                input_ids = torch.tensor([[int(target_tokens[-1])]], dtype=torch.long, device=self.device)
+                position_ids = torch.tensor([[len(cached_tokens)]], dtype=torch.long, device=self.device)
+                cache_seq_indices = torch.tensor([[len(cached_tokens)]], dtype=torch.long, device=self.device)
+                row_indices = torch.tensor([int(row_index)], dtype=torch.long, device=self.device)
+                attention_mask = torch.zeros((1, 1, 1, self.max_len), dtype=self.model.dtype, device=self.device)
+                attention_mask[0, 0, 0, : len(cached_tokens) + 1] = 1
+                start_ns = perf_counter_ns()
+                logits = self.batch_engine.forward_rows(
+                    input_ids=input_ids,
+                    position_ids=position_ids,
+                    row_indices=row_indices,
+                    cache_seq_indices=cache_seq_indices,
+                    attention_mask=attention_mask,
+                )
+                end_ns = perf_counter_ns()
+                commit_events.append(
+                    {
+                        "kind": "sampling_target_batch_session_commit_decode",
+                        "greedy_forward_kind": "qwen3_graph_sampling_target_batch_session_commit_decode",
+                        "target_session_cache_key": cache_key,
+                        "target_session_row_index": int(row_index),
+                        "prefix_len": len(cached_tokens),
+                        "token_id": int(target_tokens[-1]),
+                        "start_ns": start_ns,
+                        "end_ns": end_ns,
+                        "duration_ms": _duration_ms(start_ns, end_ns),
+                        "sampling_target_session_verify": True,
+                        "sampling_target_session_batch_verify": True,
+                        "graph_greedy_draft": False,
+                        "explicit_kv_cache": True,
+                        "cuda_graph": False,
+                    }
+                )
+                cache["next_use"] = int(cache.get("next_use", 0)) + 1
+                sessions[cache_key] = {
+                    "cache_key": cache_key,
+                    "row_index": int(row_index),
+                    "tokens": tuple(target_tokens),
+                    "next_logits": logits[0, 0].detach().clone(),
+                    "request_id": request_id,
+                    "last_use": int(cache["next_use"]),
+                }
+                row_keys[int(row_index)] = cache_key
+                return {
+                    "target_session_cache_commit": True,
+                    "target_session_cache_key": cache_key,
+                    "target_session_cache_row_index": int(row_index),
+                    "target_session_cache_token_count": len(target_tokens),
+                    "target_session_cache_commit_kind": "append_one",
+                    "sampling_target_session_stop_reason": stop_reason,
+                    "sampling_target_session_commit_forward_count": len(commit_events),
+                    "sampling_target_session_commit_events": commit_events,
+                }
+
+            self._clear_target_linear_batch_row(torch, int(row_index))
+            input_ids = torch.tensor([target_tokens], dtype=torch.long, device=self.device)
+            position_ids = torch.arange(len(target_tokens), dtype=torch.long, device=self.device).unsqueeze(0)
+            cache_seq_indices = torch.arange(len(target_tokens), dtype=torch.long, device=self.device)
+            attention_mask = _causal_allow_mask(
+                torch,
+                query_seq_indices=cache_seq_indices,
+                max_len=self.max_len,
+                dtype=self.model.dtype,
+                device=self.device,
+            )
+            start_ns = perf_counter_ns()
+            logits = self.batch_engine.prefill(
+                input_ids=input_ids,
+                position_ids=position_ids,
+                batch_idx=int(row_index),
+                cache_seq_indices=cache_seq_indices,
+                attention_mask=attention_mask,
+            )
+            end_ns = perf_counter_ns()
+            commit_events.append(
+                {
+                    "kind": "sampling_target_batch_session_commit_rebuild",
+                    "greedy_forward_kind": "qwen3_graph_sampling_target_batch_session_commit_rebuild",
+                    "target_session_cache_key": cache_key,
+                    "target_session_row_index": int(row_index),
+                    "prefix_len": len(target_tokens),
+                    "token_id": int(target_tokens[-1]),
+                    "start_ns": start_ns,
+                    "end_ns": end_ns,
+                    "duration_ms": _duration_ms(start_ns, end_ns),
+                    "sampling_target_session_verify": True,
+                    "sampling_target_session_batch_verify": True,
+                    "graph_greedy_draft": False,
+                    "explicit_kv_cache": True,
+                    "cuda_graph": False,
+                }
+            )
+            cache["next_use"] = int(cache.get("next_use", 0)) + 1
+            sessions[cache_key] = {
+                "cache_key": cache_key,
+                "row_index": int(row_index),
+                "tokens": tuple(target_tokens),
+                "next_logits": logits[0, -1].detach().clone(),
+                "request_id": request_id,
+                "last_use": int(cache["next_use"]),
+            }
+            row_keys[int(row_index)] = cache_key
+            return {
+                "target_session_cache_commit": True,
+                "target_session_cache_key": cache_key,
+                "target_session_cache_row_index": int(row_index),
+                "target_session_cache_token_count": len(target_tokens),
+                "target_session_cache_commit_kind": "rebuild_actual_path",
+                "proposal_id": proposal_id,
+                "sampling_target_session_stop_reason": stop_reason,
+                "sampling_target_session_commit_forward_count": len(commit_events),
+                "sampling_target_session_commit_events": commit_events,
+            }
 
     def _linear_verify_batch_tree_attention(self, requests: list[LinearForwardInput]) -> list[LinearForwardOutput]:
         """Map each linear draft to a chain tree and verify the batch in one graph step."""
@@ -5181,6 +7055,653 @@ def _token_tensors_to_ints(torch: Any, token_tensors: list[Any]) -> list[int]:
 def _is_torch_tensor(torch: Any, value: Any) -> bool:
     tensor_type = getattr(torch, "Tensor", None)
     return tensor_type is not None and isinstance(value, tensor_type)
+
+
+def _normalize_sampling_decoding(decoding: dict[str, Any]) -> dict[str, Any]:
+    normalized = dict(decoding)
+    normalized["mode"] = "sampling"
+    normalized["temperature"] = float(normalized.get("temperature", 1.0) or 1.0)
+    normalized["top_p"] = float(normalized.get("top_p", 1.0) or 1.0)
+    raw_top_k = normalized.get("top_k")
+    normalized["top_k"] = None if raw_top_k is None or str(raw_top_k) == "" else int(raw_top_k)
+    raw_seed = normalized.get("seed")
+    normalized["seed"] = None if raw_seed is None or str(raw_seed) == "" else int(raw_seed)
+    return normalized
+
+
+def _sample_sparse_topk_from_logits(
+    torch: Any,
+    logits: Any,
+    *,
+    decoding: dict[str, Any],
+    rng: Any,
+    include_debug: bool = True,
+) -> dict[str, Any]:
+    """Sample one token from a sparse top-k q distribution."""
+    temperature = float(decoding.get("temperature", 1.0) or 1.0)
+    if temperature <= 0.0:
+        raise ValueError("classic_spec sampling temperature must be positive.")
+    top_p = float(decoding.get("top_p", 1.0) or 1.0)
+    if top_p <= 0.0:
+        raise ValueError("top_p must be positive.")
+    top_k = decoding.get("top_k")
+    if top_k is None or int(top_k) <= 0:
+        raise ValueError("qwen3_graph sampled draft requires positive top_k for sparse q transport.")
+    scaled = logits.detach().float() / temperature
+    k = min(int(top_k), int(scaled.numel()))
+    top_values, top_indices = torch.topk(scaled, k=k, largest=True, sorted=True)
+    if top_p < 1.0:
+        logsumexp = torch.logsumexp(scaled, dim=-1)
+        full_probs = torch.exp(top_values - logsumexp)
+        cumulative = torch.cumsum(full_probs, dim=0)
+        cumulative_before = torch.cat([torch.zeros_like(cumulative[:1]), cumulative[:-1]], dim=0)
+        allowed = cumulative_before < top_p
+        top_values = top_values[allowed]
+        top_indices = top_indices[allowed]
+        if int(top_values.numel()) <= 0:
+            top_values = scaled[top_indices[:1]]
+            top_indices = top_indices[:1]
+    probs = torch.softmax(top_values, dim=-1)
+    indices = _tensor_to_array(torch, top_indices, typecode="i", dtype=torch.int32)
+    values = _tensor_to_array(torch, probs, typecode="f", dtype=torch.float32)
+    uniform = rng.random()
+    cumulative_value = 0.0
+    selected_index = len(values) - 1
+    for index, prob in enumerate(values):
+        cumulative_value += float(prob)
+        if uniform <= cumulative_value:
+            selected_index = index
+            break
+    token_id = int(indices[selected_index])
+    token_prob = float(values[selected_index])
+    if token_prob <= 0.0:
+        raise ValueError("classic_spec sampled a token with zero draft probability.")
+    result = {
+        "token_id": token_id,
+        "indices": indices,
+        "values": values,
+    }
+    if include_debug:
+        result.update(
+            {
+                "token_prob": token_prob,
+                "token_logprob": math.log(token_prob),
+                "uniform": float(uniform),
+            }
+        )
+    return result
+
+
+def _tensor_to_array(torch: Any, tensor: Any, *, typecode: str, dtype: Any) -> array:
+    values = array(typecode)
+    cpu_tensor = tensor.detach().to(device="cpu", dtype=dtype).contiguous()
+    try:
+        values.frombytes(cpu_tensor.numpy().tobytes())
+    except (AttributeError, TypeError, RuntimeError):
+        values.extend(cpu_tensor.tolist())
+    return values
+
+
+def _qwen3_sampling_has_sparse_q(metadata: dict[str, Any]) -> bool:
+    if str(metadata.get("draft_distribution_format") or "") in {"sparse_binary_v1", "sparse_flat_v1"}:
+        return True
+    return (
+        metadata.get("draft_token_distribution_indices") is not None
+        and metadata.get("draft_token_distribution_values") is not None
+    )
+
+
+def _qwen3_compact_sampling_response_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
+    """Drop per-forward event arrays from sampling verify response metadata."""
+    compacted = dict(metadata or {})
+    removed_keys: list[str] = []
+
+    if "sampling_trace" in compacted:
+        sampling_trace = _qwen3_event_dicts(compacted.pop("sampling_trace"))
+        removed_keys.append("sampling_trace")
+        compacted.update(_qwen3_sampling_trace_summary(sampling_trace))
+
+    if "target_forward_events" in compacted:
+        target_forward_events = _qwen3_event_dicts(compacted.pop("target_forward_events"))
+        removed_keys.append("target_forward_events")
+        compacted.update(_qwen3_event_summary("target_forward", target_forward_events))
+
+    commit_events: list[dict[str, Any]] = []
+    if "sampling_target_session_commit_events" in compacted:
+        commit_events = _qwen3_event_dicts(compacted.pop("sampling_target_session_commit_events"))
+        removed_keys.append("sampling_target_session_commit_events")
+
+    if "sampling_target_session_commit_metadata" in compacted:
+        commit_metadata = dict(compacted.pop("sampling_target_session_commit_metadata") or {})
+        removed_keys.append("sampling_target_session_commit_metadata")
+        nested_commit_events = _qwen3_event_dicts(
+            commit_metadata.pop("sampling_target_session_commit_events", [])
+        )
+        if not commit_events:
+            commit_events = nested_commit_events
+        compacted["sampling_target_session_commit_metadata_compacted"] = True
+        compacted["sampling_target_session_commit_metadata_keys"] = sorted(commit_metadata)
+
+    if commit_events:
+        compacted.update(_qwen3_event_summary("sampling_target_session_commit", commit_events))
+    elif "sampling_target_session_commit_forward_count" in compacted:
+        compacted.setdefault("sampling_target_session_commit_event_count", 0)
+        compacted.setdefault("sampling_target_session_commit_event_total_ms", 0.0)
+        compacted.setdefault("sampling_target_session_commit_event_kinds", [])
+
+    if removed_keys:
+        compacted["sampling_response_metadata_compacted"] = True
+        compacted["sampling_response_metadata_removed_keys"] = removed_keys
+    return compacted
+
+
+def _qwen3_sampling_trace_summary(trace: list[dict[str, Any]]) -> dict[str, Any]:
+    rejected_steps = [
+        int(item.get("step"))
+        for item in trace
+        if item.get("step") is not None and not bool(item.get("accepted", True))
+    ]
+    return {
+        "sampling_trace_compacted": True,
+        "sampling_trace_count": len(trace),
+        "sampling_trace_accepted_count": sum(1 for item in trace if bool(item.get("accepted"))),
+        "sampling_trace_rejected_at": rejected_steps[0] if rejected_steps else None,
+    }
+
+
+def _qwen3_event_dicts(raw_events: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_events, list):
+        return []
+    return [
+        dict(event)
+        for event in raw_events
+        if isinstance(event, dict)
+    ]
+
+
+def _qwen3_event_summary(prefix: str, events: list[dict[str, Any]]) -> dict[str, Any]:
+    kinds = list(dict.fromkeys(str(event.get("kind") or "") for event in events if event.get("kind") is not None))
+    return {
+        f"{prefix}_event_count": len(events),
+        f"{prefix}_event_kinds": kinds,
+        f"{prefix}_event_total_ms": sum(float(event.get("duration_ms") or 0.0) for event in events),
+    }
+
+
+def _qwen3_sparse_q_metadata(metadata: dict[str, Any]) -> tuple[list[list[int]], list[list[float]], int]:
+    if str(metadata.get("draft_distribution_format") or "") == "sparse_binary_v1":
+        from specplatform.verification.binary_q import decode_sparse_binary_distribution_metadata
+
+        decoded = decode_sparse_binary_distribution_metadata(metadata)
+        if decoded is None:
+            raise ValueError("sparse binary draft distribution metadata could not be decoded.")
+        indices_by_step, values_by_step = decoded
+    elif str(metadata.get("draft_distribution_format") or "") == "sparse_flat_v1":
+        from specplatform.verification.binary_q import decode_sparse_flat_distribution_metadata
+
+        decoded = decode_sparse_flat_distribution_metadata(metadata)
+        if decoded is None:
+            raise ValueError("sparse flat draft distribution metadata could not be decoded.")
+        indices_by_step, values_by_step = decoded
+    else:
+        raw_indices = metadata.get("draft_token_distribution_indices")
+        raw_values = metadata.get("draft_token_distribution_values")
+        if raw_indices is None or raw_values is None:
+            raise ValueError("tensor-native sampling verify requires sparse draft distribution metadata.")
+        indices_by_step = [
+            [int(index) for index in list(step_indices)]
+            for step_indices in list(raw_indices)
+        ]
+        values_by_step = [
+            [float(value) for value in list(step_values)]
+            for step_values in list(raw_values)
+        ]
+    if len(indices_by_step) != len(values_by_step):
+        raise ValueError("sparse draft distribution indices/values step count mismatch.")
+    vocab_size = int(metadata.get("draft_distribution_vocab_size") or 0)
+    return indices_by_step, values_by_step, vocab_size
+
+
+def _qwen3_sparse_q_step_tensors(
+    torch: Any,
+    *,
+    metadata: dict[str, Any],
+    step_index: int,
+    vocab_size: int,
+    device: Any,
+) -> tuple[Any, Any]:
+    indices_by_step, values_by_step, metadata_vocab_size = _qwen3_sparse_q_metadata(metadata)
+    if metadata_vocab_size and int(metadata_vocab_size) != int(vocab_size):
+        raise ValueError("sparse draft distribution vocabulary size differs from target.")
+    if step_index >= len(indices_by_step) or step_index >= len(values_by_step):
+        raise ValueError("sparse draft distribution metadata is shorter than draft tokens.")
+    step_indices = [int(index) for index in list(indices_by_step[step_index])]
+    step_values = [float(value) for value in list(values_by_step[step_index])]
+    if len(step_indices) != len(step_values):
+        raise ValueError("sparse draft distribution indices/values length mismatch.")
+    if any(index < 0 or index >= int(vocab_size) for index in step_indices):
+        raise ValueError("sparse draft distribution index outside target vocabulary range.")
+    return (
+        torch.tensor(step_indices, dtype=torch.long, device=device),
+        torch.tensor(step_values, dtype=torch.float32, device=device),
+    )
+
+
+def _qwen3_sparse_q_step_tensor_cache(
+    torch: Any,
+    *,
+    metadata: dict[str, Any],
+    step_count: int,
+    vocab_size: int,
+    device: Any,
+) -> dict[str, Any]:
+    if str(metadata.get("draft_distribution_format") or "") == "sparse_binary_v1":
+        from specplatform.verification.binary_q import decode_sparse_binary_distribution_flat
+
+        decoded = decode_sparse_binary_distribution_flat(metadata)
+        if decoded is None:
+            raise ValueError("sparse binary draft distribution metadata could not be decoded.")
+        lengths, flat_indices_array, flat_values_array = decoded
+        metadata_vocab_size = int(metadata.get("draft_distribution_vocab_size") or 0)
+        if metadata_vocab_size and int(metadata_vocab_size) != int(vocab_size):
+            raise ValueError("sparse draft distribution vocabulary size differs from target.")
+        if len(lengths) < int(step_count):
+            raise ValueError("sparse binary draft distribution metadata is shorter than draft tokens.")
+        if any(int(length) < 0 for length in lengths[: int(step_count)]):
+            raise ValueError("sparse binary draft distribution step length cannot be negative.")
+        flat_indices_cpu = torch.frombuffer(flat_indices_array, dtype=torch.int32)
+        flat_values_cpu = torch.frombuffer(flat_values_array, dtype=torch.float32)
+        if int(flat_indices_cpu.numel()) != int(flat_values_cpu.numel()):
+            raise ValueError("sparse binary draft distribution flat tensor length mismatch.")
+        if int(flat_indices_cpu.numel()) > 0:
+            if bool(torch.any(flat_indices_cpu < 0).item()) or bool(torch.any(flat_indices_cpu >= int(vocab_size)).item()):
+                raise ValueError("sparse binary draft distribution index outside target vocabulary range.")
+        offsets: list[int] = []
+        cursor = 0
+        for step_index in range(int(step_count)):
+            offsets.append(cursor)
+            length = int(lengths[step_index])
+            cursor += length
+        return {
+            "source": "binary_flat",
+            "step_count": int(step_count),
+            "vocab_size": int(vocab_size),
+            "device": device,
+            "lengths": [int(length) for length in lengths[: int(step_count)]],
+            "offsets": offsets,
+            "flat_indices_cpu": flat_indices_cpu,
+            "flat_values_cpu": flat_values_cpu,
+            "_flat_indices_array": flat_indices_array,
+            "_flat_values_array": flat_values_array,
+            "tensor_cache": {},
+            "materialized_steps": [],
+        }
+
+    indices_by_step, values_by_step, metadata_vocab_size = _qwen3_sparse_q_metadata(metadata)
+    if metadata_vocab_size and int(metadata_vocab_size) != int(vocab_size):
+        raise ValueError("sparse draft distribution vocabulary size differs from target.")
+    if len(indices_by_step) < int(step_count) or len(values_by_step) < int(step_count):
+        raise ValueError("sparse draft distribution metadata is shorter than draft tokens.")
+    cleaned_indices_by_step: list[list[int]] = []
+    cleaned_values_by_step: list[list[float]] = []
+    for step_index in range(int(step_count)):
+        step_indices = [int(index) for index in list(indices_by_step[step_index])]
+        step_values = [float(value) for value in list(values_by_step[step_index])]
+        if len(step_indices) != len(step_values):
+            raise ValueError("sparse draft distribution indices/values length mismatch.")
+        if any(index < 0 or index >= int(vocab_size) for index in step_indices):
+            raise ValueError("sparse draft distribution index outside target vocabulary range.")
+        cleaned_indices_by_step.append(step_indices)
+        cleaned_values_by_step.append(step_values)
+    return {
+        "source": "sparse_metadata",
+        "step_count": int(step_count),
+        "vocab_size": int(vocab_size),
+        "device": device,
+        "indices_by_step": cleaned_indices_by_step,
+        "values_by_step": cleaned_values_by_step,
+        "tensor_cache": {},
+        "materialized_steps": [],
+    }
+
+
+def _qwen3_sparse_q_tensors_for_step(torch: Any, cache: dict[str, Any], step_index: int) -> tuple[Any, Any]:
+    step_index = int(step_index)
+    if step_index < 0 or step_index >= int(cache.get("step_count") or 0):
+        raise ValueError("sparse draft distribution metadata is shorter than draft tokens.")
+    tensor_cache = cache.setdefault("tensor_cache", {})
+    cached = tensor_cache.get(step_index)
+    if cached is not None:
+        return cached
+
+    device = cache.get("device")
+    source = str(cache.get("source") or "")
+    if source == "binary_flat":
+        offset = int(list(cache.get("offsets") or [])[step_index])
+        length = int(list(cache.get("lengths") or [])[step_index])
+        flat_indices_cpu = cache["flat_indices_cpu"]
+        flat_values_cpu = cache["flat_values_cpu"]
+        q_indices = flat_indices_cpu.narrow(0, offset, length).to(device=device, dtype=torch.long)
+        q_values = flat_values_cpu.narrow(0, offset, length).to(device=device, dtype=torch.float32)
+    elif source == "sparse_metadata":
+        q_indices = torch.tensor(
+            [int(index) for index in list(cache["indices_by_step"][step_index])],
+            dtype=torch.long,
+            device=device,
+        )
+        q_values = torch.tensor(
+            [float(value) for value in list(cache["values_by_step"][step_index])],
+            dtype=torch.float32,
+            device=device,
+        )
+    else:
+        raise ValueError("unknown sparse draft distribution tensor cache source.")
+
+    cached = (q_indices, q_values)
+    tensor_cache[step_index] = cached
+    materialized_steps = cache.setdefault("materialized_steps", [])
+    if step_index not in materialized_steps:
+        materialized_steps.append(step_index)
+    return cached
+
+
+def _qwen3_sampling_distribution_from_logits(torch: Any, logits: Any, config: Any) -> Any:
+    temperature = float(getattr(config, "temperature", 1.0) or 1.0)
+    if temperature <= 0.0:
+        raise ValueError("sampling temperature must be positive.")
+    probs = torch.softmax(logits.detach().float() / temperature, dim=-1)
+    top_k = getattr(config, "top_k", None)
+    if top_k is not None and int(top_k) > 0 and int(top_k) < int(probs.numel()):
+        k = int(top_k)
+        top_values, top_indices = torch.topk(probs, k=k, largest=True, sorted=True)
+        sparse_probs = torch.zeros_like(probs)
+        sparse_probs.scatter_(0, top_indices, top_values)
+        probs = sparse_probs
+    top_p = float(getattr(config, "top_p", 1.0) or 1.0)
+    if top_p <= 0.0:
+        raise ValueError("top_p must be positive.")
+    if top_p < 1.0:
+        sorted_probs, sorted_indices = torch.sort(probs, descending=True)
+        cumulative = torch.cumsum(sorted_probs, dim=0)
+        cumulative_before = torch.cat([torch.zeros_like(cumulative[:1]), cumulative[:-1]], dim=0)
+        allowed = cumulative_before < top_p
+        if not bool(torch.any(allowed).item()):
+            allowed = torch.zeros_like(allowed, dtype=torch.bool)
+            allowed[0] = True
+        nucleus_probs = torch.zeros_like(probs)
+        nucleus_probs.scatter_(0, sorted_indices[allowed], sorted_probs[allowed])
+        probs = nucleus_probs
+    return _qwen3_normalize_probs(torch, probs)
+
+
+def _qwen3_sparse_target_distribution_from_logits(torch: Any, logits: Any, config: Any) -> tuple[Any, Any, int] | None:
+    """Return the exact sparse target distribution when top-k makes p sparse."""
+    temperature = float(getattr(config, "temperature", 1.0) or 1.0)
+    if temperature <= 0.0:
+        raise ValueError("sampling temperature must be positive.")
+    top_p = float(getattr(config, "top_p", 1.0) or 1.0)
+    if top_p <= 0.0:
+        raise ValueError("top_p must be positive.")
+    scaled = logits.detach().float() / temperature
+    vocab_size = int(scaled.numel())
+    top_k = getattr(config, "top_k", None)
+    if top_k is None or int(top_k) <= 0 or int(top_k) >= vocab_size:
+        return None
+    k = min(int(top_k), vocab_size)
+    top_values, top_indices = torch.topk(scaled, k=k, largest=True, sorted=True)
+    if top_p < 1.0:
+        logsumexp = torch.logsumexp(scaled, dim=-1)
+        raw_probs = torch.exp(top_values - logsumexp)
+        cumulative = torch.cumsum(raw_probs, dim=0)
+        cumulative_before = torch.cat([torch.zeros_like(cumulative[:1]), cumulative[:-1]], dim=0)
+        allowed = cumulative_before < top_p
+        if not bool(torch.any(allowed).item()):
+            allowed = torch.zeros_like(allowed, dtype=torch.bool)
+            allowed[0] = True
+        top_values = top_values[allowed]
+        top_indices = top_indices[allowed]
+    token_order = torch.argsort(top_indices)
+    sparse_indices = top_indices[token_order].to(dtype=torch.long)
+    sparse_values = torch.softmax(top_values[token_order], dim=-1).to(dtype=torch.float32)
+    return sparse_indices, sparse_values, vocab_size
+
+
+def _qwen3_normalize_probs(torch: Any, probs: Any) -> Any:
+    total = torch.sum(probs)
+    if float(total.detach().cpu().item()) <= 0.0:
+        raise ValueError("cannot normalize an empty probability distribution.")
+    return probs / total
+
+
+def _qwen3_sample_index_from_probs(torch: Any, probs: Any, rng: Any) -> int:
+    probs = _qwen3_normalize_probs(torch, probs.detach().float())
+    cumulative = torch.cumsum(probs, dim=0)
+    threshold = torch.tensor(float(rng.random()), dtype=cumulative.dtype, device=cumulative.device)
+    token = torch.searchsorted(cumulative, threshold, right=False)
+    token = torch.clamp(token, min=0, max=int(probs.numel()) - 1)
+    return int(token.detach().cpu().item())
+
+
+def _qwen3_sample_index_from_sparse_probs(torch: Any, indices: Any, values: Any, rng: Any) -> int:
+    values = _qwen3_normalize_probs(torch, values.detach().float())
+    cumulative = torch.cumsum(values, dim=0)
+    threshold = torch.tensor(float(rng.random()), dtype=cumulative.dtype, device=cumulative.device)
+    sparse_offset = torch.searchsorted(cumulative, threshold, right=False)
+    sparse_offset = torch.clamp(sparse_offset, min=0, max=int(values.numel()) - 1)
+    return int(indices[sparse_offset].detach().cpu().item())
+
+
+def _qwen3_q_token_prob(torch: Any, q_indices: Any, q_values: Any, draft_token: int) -> float:
+    mask = q_indices == int(draft_token)
+    if not bool(torch.any(mask).item()):
+        return 0.0
+    return float(torch.sum(q_values[mask]).detach().cpu().item())
+
+
+def _qwen3_sparse_token_prob_tensor(torch: Any, indices: Any, values: Any, token_id: int) -> Any:
+    mask = indices == int(token_id)
+    return torch.sum(values.detach().float()[mask])
+
+
+def _qwen3_sparse_token_prob(torch: Any, indices: Any, values: Any, token_id: int) -> float:
+    mask = indices == int(token_id)
+    if not bool(torch.any(mask).item()):
+        return 0.0
+    return float(torch.sum(values[mask]).detach().cpu().item())
+
+
+def _qwen3_residual_distribution(torch: Any, target_probs: Any, q_indices: Any, q_values: Any) -> Any:
+    residual = target_probs.detach().float().clone()
+    updated = torch.clamp(residual[q_indices] - q_values.detach().float(), min=0.0)
+    residual[q_indices] = updated
+    if float(torch.sum(residual).detach().cpu().item()) <= 0.0:
+        return _qwen3_normalize_probs(torch, target_probs.detach().float())
+    return _qwen3_normalize_probs(torch, residual)
+
+
+def _qwen3_sparse_residual_distribution(torch: Any, p_indices: Any, p_values: Any, q_indices: Any, q_values: Any) -> tuple[Any, Any]:
+    residual_values = p_values.detach().float().clone()
+    if int(p_indices.numel()) > 0 and int(q_indices.numel()) > 0:
+        matches = p_indices.unsqueeze(1) == q_indices.to(device=p_indices.device).unsqueeze(0)
+        q_on_p_support = torch.sum(
+            matches.to(dtype=residual_values.dtype) * q_values.detach().float().to(device=residual_values.device).unsqueeze(0),
+            dim=1,
+        )
+        residual_values = torch.clamp(residual_values - q_on_p_support, min=0.0)
+    if float(torch.sum(residual_values).detach().cpu().item()) <= 0.0:
+        return p_indices, _qwen3_normalize_probs(torch, p_values.detach().float())
+    return p_indices, _qwen3_normalize_probs(torch, residual_values)
+
+
+def _qwen3_sampling_verify_tensor_result(
+    torch: Any,
+    *,
+    raw_request: dict[str, Any],
+    config: Any,
+    target_result: dict[str, Any],
+    rng: Any,
+) -> dict[str, Any]:
+    start_ns = perf_counter_ns()
+    request_id = str(raw_request.get("request_id"))
+    proposal_id = str(raw_request.get("proposal_id"))
+    metadata = dict(raw_request.get("metadata") or {})
+    draft_tokens = [int(token_id) for token_id in list(raw_request.get("draft_tokens") or [])]
+    eos_token_ids = {int(token_id) for token_id in list(raw_request.get("eos_token_ids") or [])}
+    allow_bonus = bool(raw_request.get("allow_bonus", True))
+    step_logits = list(target_result.get("step_logits") or [])
+    if len(step_logits) < len(draft_tokens):
+        raise ValueError("target tensor sampling path returned too few draft logits.")
+    target_metadata = {
+        "sampling_target_verify_backend": "target_session_batch_qwen3_graph",
+        "sampling_target_session_verify": True,
+        "sampling_target_session_batch_verify": True,
+        **dict(target_result.get("metadata") or {}),
+        "sampling_target_tensor_native_verify": True,
+        "sampling_target_sparse_q_tensor_verify": True,
+    }
+    accepted_prefix_len = 0
+    verified_tokens: list[int] = []
+    trace: list[dict[str, Any]] = []
+
+    def finish(
+        *,
+        stop_reason: str,
+        correction_token: int | None,
+        bonus_token: int | None,
+        accepted_tokens_for_commit: list[int],
+        extra_metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        commit_metadata: dict[str, Any] = {}
+        commit = target_result.get("commit")
+        if callable(commit):
+            commit_metadata = dict(
+                commit(
+                    accepted_tokens=[int(token_id) for token_id in accepted_tokens_for_commit],
+                    correction_token=None if correction_token is None else int(correction_token),
+                    bonus_token=None if bonus_token is None else int(bonus_token),
+                    stop_reason=str(stop_reason),
+                )
+                or {}
+            )
+            commit_metadata = {
+                "sampling_target_session_commit": True,
+                "sampling_target_session_commit_metadata": commit_metadata,
+                **commit_metadata,
+            }
+        end_ns = perf_counter_ns()
+        response_metadata = {
+            "decoding_mode": "sampling",
+            "sampling_verifier": True,
+            "sampling_correction": stop_reason == "sampling_rejected",
+            "sampling_stop_reason": stop_reason,
+            "single_run_token_match_required": False,
+            "fixed_seed_reproducible": getattr(config, "seed", None) is not None,
+            "target_forward_call_count": len(trace) + (1 if stop_reason == "all_accepted_bonus_sampled" else 0),
+            "sampling_trace": trace,
+            **target_metadata,
+            **commit_metadata,
+            **dict(extra_metadata or {}),
+        }
+        response_metadata = _qwen3_compact_sampling_response_metadata(response_metadata)
+        return {
+            "request_id": request_id,
+            "proposal_id": proposal_id,
+            "accepted_prefix_len": int(accepted_prefix_len),
+            "verified_tokens": [int(token_id) for token_id in verified_tokens],
+            "correction_token": None if correction_token is None else int(correction_token),
+            "bonus_token": None if bonus_token is None else int(bonus_token),
+            "decoding": config.to_dict(),
+            "metadata": response_metadata,
+            "timing": {
+                "target_forward_total_ms": _duration_ms(start_ns, end_ns),
+                "target_forward_events": [
+                    {
+                        "kind": "linear_sampling_tensor_verify",
+                        "start_ns": start_ns,
+                        "end_ns": end_ns,
+                        "duration_ms": _duration_ms(start_ns, end_ns),
+                        "metadata": response_metadata,
+                    }
+                ],
+            },
+        }
+
+    for step_index, draft_token in enumerate(draft_tokens):
+        target_probs = _qwen3_sampling_distribution_from_logits(torch, step_logits[step_index], config)
+        vocab_size = int(target_probs.numel())
+        if draft_token < 0 or draft_token >= vocab_size:
+            raise ValueError("draft token is outside target vocabulary range.")
+        q_indices, q_values = _qwen3_sparse_q_step_tensors(
+            torch,
+            metadata=metadata,
+            step_index=step_index,
+            vocab_size=vocab_size,
+            device=target_probs.device,
+        )
+        q_token = _qwen3_q_token_prob(torch, q_indices, q_values, draft_token)
+        if q_token <= 0.0:
+            raise ValueError("draft distribution assigns zero probability to its emitted token.")
+        p_token = float(target_probs[draft_token].detach().cpu().item())
+        accept_probability = min(1.0, p_token / q_token)
+        uniform = rng.random()
+        accepted = uniform <= accept_probability
+        trace.append(
+            {
+                "step": step_index,
+                "draft_token": int(draft_token),
+                "target_prob": float(p_token),
+                "draft_prob": float(q_token),
+                "accept_probability": float(accept_probability),
+                "uniform": float(uniform),
+                "accepted": bool(accepted),
+            }
+        )
+        if accepted:
+            accepted_prefix_len += 1
+            verified_tokens.append(int(draft_token))
+            if draft_token in eos_token_ids:
+                return finish(
+                    stop_reason="matched_eos",
+                    correction_token=None,
+                    bonus_token=None,
+                    accepted_tokens_for_commit=list(verified_tokens),
+                )
+            continue
+
+        correction_probs = _qwen3_residual_distribution(torch, target_probs, q_indices, q_values)
+        correction_token = _qwen3_sample_index_from_probs(torch, correction_probs, rng)
+        verified_tokens.append(int(correction_token))
+        return finish(
+            stop_reason="sampling_rejected",
+            correction_token=int(correction_token),
+            bonus_token=None,
+            accepted_tokens_for_commit=list(verified_tokens[:-1]),
+            extra_metadata={
+                "sampling_rejected_at": int(step_index),
+                "sampling_correction_token": int(correction_token),
+            },
+        )
+
+    if not allow_bonus:
+        return finish(
+            stop_reason="bonus_skipped",
+            correction_token=None,
+            bonus_token=None,
+            accepted_tokens_for_commit=list(verified_tokens),
+        )
+
+    bonus_logits = target_result.get("bonus_logits")
+    if bonus_logits is None:
+        raise ValueError("target tensor sampling path did not provide bonus logits.")
+    bonus_probs = _qwen3_sampling_distribution_from_logits(torch, bonus_logits, config)
+    bonus_token = _qwen3_sample_index_from_probs(torch, bonus_probs, rng)
+    return finish(
+        stop_reason="all_accepted_bonus_sampled",
+        correction_token=None,
+        bonus_token=int(bonus_token),
+        accepted_tokens_for_commit=list(verified_tokens),
+        extra_metadata={"sampling_bonus_token": int(bonus_token)},
+    )
 
 
 def _greedy_draft_cache_key(*, request_id: str | None, runner_id: str) -> str:

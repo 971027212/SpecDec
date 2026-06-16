@@ -196,6 +196,59 @@ class MethodTuningRunnerTest(unittest.TestCase):
         self.assertTrue(Path(profile).is_absolute())
         self.assertTrue(profile.endswith("experiments/calibration/profile.json"))
 
+    def test_classic_spec_candidate_writes_official_sampling_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = self.runner.build_parser().parse_args(
+                [
+                    "--methods",
+                    "classic_spec",
+                    "--classic-spec-top-ks",
+                    "64",
+                    "--classic-spec-max-draft-tokens",
+                    "4",
+                    "--classic-spec-initial-draft-tokens",
+                    "3",
+                    "--classic-spec-dynamic-max-tokens",
+                    "4",
+                    "--classic-spec-linear-verify-backends",
+                    "session_block",
+                ]
+            )
+
+            candidates = self.runner._candidate_specs(
+                args,
+                _base_config(),
+                config_root=root / "configs",
+                run_root=root / "runs",
+            )
+
+        self.assertEqual(len(candidates), 1)
+        config = candidates[0]["config"]
+        self.assertEqual(config["run"]["methods"], ["target_only", "classic_spec"])
+        self.assertEqual(config["target"]["target_only_baseline"], "target_only_sampling")
+        self.assertEqual(
+            config["generation"]["decoding"],
+            {"mode": "sampling", "temperature": 1.0, "top_p": 1.0, "top_k": 64},
+        )
+        self.assertEqual(config["classic_spec"]["max_draft_tokens"], 4)
+        self.assertTrue(config["classic_spec"]["allow_bonus"])
+        self.assertEqual(config["classic_spec"]["linear_verify_backend"], "session_block")
+        self.assertTrue(config["classic_spec"]["require_sparse_q"])
+        self.assertEqual(config["classic_spec"]["draft_distribution_transport"], "sparse")
+        self.assertEqual(config["classic_spec"]["decoding"]["top_k"], 64)
+        self.assertEqual(
+            config["classic_spec"]["dynamic_lookahead"],
+            {
+                "enabled": True,
+                "min_tokens": 1,
+                "initial_tokens": 3,
+                "max_tokens": 4,
+                "increase": 1,
+                "decrease": 1,
+            },
+        )
+
 
 def _base_config() -> dict:
     return {
@@ -225,6 +278,22 @@ def _base_config() -> dict:
             "max_batch_count": 0,
             "initial_draft_length": 7,
             "max_draft_length": 8,
+        },
+        "classic_spec": {
+            "max_draft_tokens": 4,
+            "allow_bonus": True,
+            "linear_verify_backend": "session_block",
+            "require_sparse_q": True,
+            "draft_distribution_transport": "sparse",
+            "decoding": {"mode": "sampling", "temperature": 1.0, "top_p": 1.0, "top_k": 64},
+            "dynamic_lookahead": {
+                "enabled": True,
+                "min_tokens": 1,
+                "initial_tokens": 3,
+                "max_tokens": 4,
+                "increase": 1,
+                "decrease": 1,
+            },
         },
     }
 
@@ -263,6 +332,15 @@ def _minimal_params(method: str) -> dict:
             "batch_size": 4,
             "proactive_tokens": 4,
             "queue_max_wait_ms": None,
+        }
+    if method == "classic_spec":
+        return {
+            "top_k": 64,
+            "max_draft_tokens": 4,
+            "initial_tokens": 3,
+            "dynamic_max_tokens": 4,
+            "dynamic_enabled": True,
+            "linear_verify_backend": "session_block",
         }
     return {
         "max_draft_length": 4,

@@ -10,6 +10,9 @@ sled_async
 dip_sd
 ```
 
+`classic_spec` is registered as an optional public recipe for classic linear
+speculative decoding, but it is not part of the default fast comparison.
+
 ## Active Paths
 
 ```text
@@ -24,7 +27,7 @@ A100 target URL: http://172.16.11.62:8011
 src/specplatform/
   core/          shared request, proposal, result, and target data types
   draft/         draft worker registry and runner adapters
-  methods/       SpecEdge, SLED, DIP-SD, and internal linear strategy
+  methods/       component registry plus SpecEdge, SLED, DIP-SD, classic linear strategies
   metrics/       artifacts, summaries, plots, and timing chart writers
   model/         CausalLM runner interface plus Qwen3 graph backend
   runtime/       stop/wait, async, and distributed batch pipeline engines
@@ -33,14 +36,19 @@ src/specplatform/
   verification/  HTTP/local linear, tree, sampling, and target-only verification
 ```
 
-The public experiment runner only accepts:
+The default comparison uses:
 
 ```text
 target_only,specedge_pipeline,sled_async,dip_sd
 ```
 
+The public method registry also accepts `classic_spec` for explicit runs.
+
 Internal `linear` and `tree` components are kept because SLED, DIP-SD, and
 SpecEdge need them for proposal generation and target verification.
+
+`PLATFORM_CAPABILITIES.md` records which cross-device optimizations are shared
+platform capabilities and which parts remain method-specific algorithm logic.
 
 ## Scripts
 

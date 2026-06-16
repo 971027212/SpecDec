@@ -131,6 +131,25 @@ pipeline:
   max_depth: 8
   proactive_depth: 3
 
+classic_spec:
+  max_draft_tokens: 6
+  allow_bonus: true
+  linear_verify_backend: session_block
+  require_sparse_q: true
+  draft_distribution_transport: sparse
+  decoding:
+    mode: sampling
+    temperature: 1.0
+    top_p: 1.0
+    top_k: 16
+  dynamic_lookahead:
+    enabled: true
+    min_tokens: 1
+    initial_tokens: 2
+    max_tokens: 4
+    increase: 1
+    decrease: 1
+
 specedge:
   official: true
   proactive:

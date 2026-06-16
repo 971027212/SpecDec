@@ -10,6 +10,15 @@ from specplatform.draft.registry import (
     DraftWorkerRegistry,
     draft_worker_configs_from_settings,
 )
+from specplatform.draft.distribution import (
+    FULL_VOCAB_FORMAT,
+    SPARSE_NONZERO_FORMAT,
+    draft_distribution_is_sparse_smaller,
+    draft_distribution_metadata,
+    normalize_draft_distribution_transport,
+    sparse_draft_distribution_metadata,
+    sparse_draft_distribution_payload,
+)
 from specplatform.draft.runner import DraftGeneration, GreedyDraftRunner, TopKTreeDraftRunner, TreeDraftGeneration
 
 __all__ = [
@@ -18,8 +27,15 @@ __all__ = [
     "DraftWorker",
     "DraftWorkerConfig",
     "DraftWorkerRegistry",
+    "FULL_VOCAB_FORMAT",
     "GreedyDraftRunner",
+    "SPARSE_NONZERO_FORMAT",
     "TopKTreeDraftRunner",
     "TreeDraftGeneration",
+    "draft_distribution_is_sparse_smaller",
+    "draft_distribution_metadata",
     "draft_worker_configs_from_settings",
+    "normalize_draft_distribution_transport",
+    "sparse_draft_distribution_metadata",
+    "sparse_draft_distribution_payload",
 ]

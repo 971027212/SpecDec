@@ -13,7 +13,13 @@ from specplatform.methods.base import (
     ReconcileResult,
 )
 from specplatform.methods.dip_sd import DiPSDPlanningPolicy
-from specplatform.methods.linear import GreedyPrefixAcceptancePolicy, LinearCandidateStrategy, SamplingPrefixAcceptancePolicy
+from specplatform.methods.linear import (
+    ClassicSpecCandidateStrategy,
+    GreedyPrefixAcceptancePolicy,
+    LinearCandidateStrategy,
+    SamplingPrefixAcceptancePolicy,
+)
+from specplatform.methods.registry import ComponentRegistry, ComponentSpec, DEFAULT_METHOD_REGISTRY, MethodRecipe
 from specplatform.methods.sled import (
     SLEDAsyncDraftPolicy,
     SLEDAsyncReconcilePolicy,
@@ -43,9 +49,14 @@ from specplatform.methods.specedge_official import (
 __all__ = [
     "AcceptancePolicy",
     "CandidateStrategy",
+    "ComponentRegistry",
+    "ComponentSpec",
+    "DEFAULT_METHOD_REGISTRY",
+    "ClassicSpecCandidateStrategy",
     "DiPSDPlanningPolicy",
     "GreedyPrefixAcceptancePolicy",
     "LinearCandidateStrategy",
+    "MethodRecipe",
     "OfficialAcceptReorder",
     "OfficialDraftBeam",
     "OfficialProactiveDraftRecord",

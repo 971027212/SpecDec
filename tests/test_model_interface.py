@@ -22,6 +22,8 @@ from specplatform.model import (
     qwen3_graph_fallback_capabilities,
 )
 from specplatform.model.qwen3_graph import load_qwen3_graph_or_fallback
+from specplatform.verification import LinearVerifyRequest, SamplingLinearVerifier
+from specplatform.verification.binary_q import decode_linear_request_binary_q, encode_linear_request_binary_q
 
 
 class ScriptedCausalLMRunner(CausalLMRunner):
@@ -737,6 +739,493 @@ class CausalLMRunnerInterfaceTest(unittest.TestCase):
         self.assertEqual(second.bonus_token, 7)
         self.assertTrue(second.metadata["target_session_cache_reused"])
         self.assertEqual(second.metadata["linear_forward_batch_kind"], "linear_target_session_qwen3_graph")
+
+    def test_qwen3_graph_sampling_verify_reuses_target_session_after_bonus_commit(self) -> None:
+        """Classic sampling verify should commit accepted draft plus sampled bonus."""
+        import torch
+
+        class FakeLinearEngine:
+            def __init__(self) -> None:
+                self.reset_calls = 0
+                self.prefill_calls = 0
+                self.forward_calls = 0
+
+            def reset(self) -> None:
+                self.reset_calls += 1
+
+            def prefill(self, *, input_ids, position_ids, batch_idx, cache_seq_indices, attention_mask):
+                del position_ids, batch_idx, cache_seq_indices, attention_mask
+                self.prefill_calls += 1
+                tokens = [int(value) for value in input_ids[0].tolist()]
+                logits = torch.full((1, len(tokens), 16), -10.0, dtype=torch.float32)
+                for index, token_id in enumerate(tokens):
+                    logits[0, index, (token_id + 1) % 16] = 10.0
+                return logits
+
+            def forward(self, *, input_ids, position_ids, cache_batch_indices, cache_seq_indices, attention_mask):
+                del position_ids, cache_batch_indices, cache_seq_indices, attention_mask
+                self.forward_calls += 1
+                token_id = int(input_ids[0, -1].item())
+                logits = torch.full((1, 1, 16), -10.0, dtype=torch.float32)
+                logits[0, 0, (token_id + 1) % 16] = 10.0
+                return logits
+
+        def delta(token_id: int) -> list[float]:
+            probs = [0.0] * 16
+            probs[int(token_id)] = 1.0
+            return probs
+
+        engine = FakeLinearEngine()
+        runner = Qwen3GraphCausalLMRunner(
+            runner_id="graph",
+            tokenizer=SimpleNamespace(),
+            model=SimpleNamespace(dtype=torch.float32),
+            engine=engine,
+            max_len=16,
+            max_graph_tokens=4,
+            device="cpu",
+        )
+        verifier = SamplingLinearVerifier(model=runner)
+
+        first = verifier.verify_request(
+            LinearVerifyRequest(
+                request_id="req-a",
+                proposal_id="p0",
+                prefix_ids=[1, 2, 3],
+                draft_tokens=[4],
+                allow_bonus=True,
+                decoding={"mode": "sampling", "seed": 7},
+                metadata={
+                    "request_id": "req-a",
+                    "proposal_id": "p0",
+                    "target_session_run_id": "run-sampling",
+                    "draft_token_distributions": [delta(4)],
+                    "sampling_target_verify_backend": "target_session",
+                },
+            )
+        )
+        second = verifier.verify_request(
+            LinearVerifyRequest(
+                request_id="req-a",
+                proposal_id="p1",
+                prefix_ids=[1, 2, 3, 4, 5],
+                draft_tokens=[6],
+                allow_bonus=True,
+                decoding={"mode": "sampling", "seed": 7},
+                metadata={
+                    "request_id": "req-a",
+                    "proposal_id": "p1",
+                    "target_session_run_id": "run-sampling",
+                    "draft_token_distributions": [delta(6)],
+                    "sampling_target_verify_backend": "target_session",
+                },
+            )
+        )
+
+        self.assertEqual(engine.reset_calls, 1)
+        self.assertEqual(engine.prefill_calls, 1)
+        self.assertEqual(first.accepted_prefix_len, 1)
+        self.assertEqual(first.bonus_token, 5)
+        self.assertEqual(first.metadata["sampling_target_verify_backend"], "target_session_qwen3_graph")
+        self.assertEqual(first.metadata["target_session_cache_commit_kind"], "append_one")
+        self.assertEqual(first.metadata["target_session_cache_token_count"], 5)
+        self.assertTrue(second.metadata["target_session_cache_reused"])
+        self.assertEqual(second.accepted_prefix_len, 1)
+        self.assertEqual(second.bonus_token, 7)
+
+    def test_qwen3_graph_sampling_verify_rebuilds_session_after_rejection(self) -> None:
+        """Classic sampling rejection must replace speculative draft cache with correction path."""
+        import torch
+
+        class FakeLinearEngine:
+            def __init__(self) -> None:
+                self.reset_calls = 0
+                self.prefill_calls = 0
+                self.forward_calls = 0
+
+            def reset(self) -> None:
+                self.reset_calls += 1
+
+            def prefill(self, *, input_ids, position_ids, batch_idx, cache_seq_indices, attention_mask):
+                del position_ids, batch_idx, cache_seq_indices, attention_mask
+                self.prefill_calls += 1
+                tokens = [int(value) for value in input_ids[0].tolist()]
+                logits = torch.full((1, len(tokens), 16), -10.0, dtype=torch.float32)
+                for index, token_id in enumerate(tokens):
+                    logits[0, index, (token_id + 1) % 16] = 10.0
+                return logits
+
+            def forward(self, *, input_ids, position_ids, cache_batch_indices, cache_seq_indices, attention_mask):
+                del position_ids, cache_batch_indices, cache_seq_indices, attention_mask
+                self.forward_calls += 1
+                token_id = int(input_ids[0, -1].item())
+                logits = torch.full((1, 1, 16), -10.0, dtype=torch.float32)
+                logits[0, 0, (token_id + 1) % 16] = 10.0
+                return logits
+
+        def delta(token_id: int) -> list[float]:
+            probs = [0.0] * 16
+            probs[int(token_id)] = 1.0
+            return probs
+
+        engine = FakeLinearEngine()
+        runner = Qwen3GraphCausalLMRunner(
+            runner_id="graph",
+            tokenizer=SimpleNamespace(),
+            model=SimpleNamespace(dtype=torch.float32),
+            engine=engine,
+            max_len=16,
+            max_graph_tokens=4,
+            device="cpu",
+        )
+        verifier = SamplingLinearVerifier(model=runner)
+
+        rejected = verifier.verify_request(
+            LinearVerifyRequest(
+                request_id="req-r",
+                proposal_id="p0",
+                prefix_ids=[1, 2, 3],
+                draft_tokens=[5],
+                allow_bonus=True,
+                decoding={"mode": "sampling", "seed": 7},
+                metadata={
+                    "request_id": "req-r",
+                    "proposal_id": "p0",
+                    "target_session_run_id": "run-sampling",
+                    "draft_token_distributions": [delta(5)],
+                    "sampling_target_verify_backend": "target_session",
+                },
+            )
+        )
+        after_rebuild = verifier.verify_request(
+            LinearVerifyRequest(
+                request_id="req-r",
+                proposal_id="p1",
+                prefix_ids=[1, 2, 3, 4],
+                draft_tokens=[5],
+                allow_bonus=True,
+                decoding={"mode": "sampling", "seed": 7},
+                metadata={
+                    "request_id": "req-r",
+                    "proposal_id": "p1",
+                    "target_session_run_id": "run-sampling",
+                    "draft_token_distributions": [delta(5)],
+                    "sampling_target_verify_backend": "target_session",
+                },
+            )
+        )
+
+        self.assertEqual(rejected.accepted_prefix_len, 0)
+        self.assertEqual(rejected.correction_token, 4)
+        self.assertEqual(rejected.metadata["target_session_cache_commit_kind"], "rebuild_actual_path")
+        self.assertEqual(rejected.metadata["target_session_cache_token_count"], 4)
+        self.assertTrue(after_rebuild.metadata["target_session_cache_reused"])
+        self.assertEqual(after_rebuild.accepted_prefix_len, 1)
+        self.assertEqual(after_rebuild.bonus_token, 6)
+
+    def test_qwen3_graph_sampling_batch_verify_reuses_per_request_rows(self) -> None:
+        """Classic sampling batch verify should share target decode groups across requests."""
+        import torch
+
+        class ForbiddenSingleEngine:
+            def reset(self) -> None:
+                raise AssertionError("sampling batch verify should use the batch engine")
+
+        class FakeBatchEngine:
+            def __init__(self) -> None:
+                self.prefill_calls = 0
+                self.forward_rows_calls = 0
+                self.forward_row_indices: list[list[int]] = []
+                self.removed_rows: list[int] = []
+
+            def reset(self) -> None:
+                raise AssertionError("batch session verify should not reset all rows")
+
+            def remove_requests(self, rows) -> None:
+                self.removed_rows.extend(int(row) for row in rows.cpu().tolist())
+
+            def prefill(self, *, input_ids, position_ids, batch_idx, cache_seq_indices, attention_mask):
+                del position_ids, cache_seq_indices, attention_mask
+                self.prefill_calls += 1
+                tokens = [int(value) for value in input_ids[0].tolist()]
+                logits = torch.full((1, len(tokens), 32), -10.0, dtype=torch.float32)
+                for index, token_id in enumerate(tokens):
+                    logits[0, index, (token_id + 1) % 32] = 10.0
+                return logits
+
+            def forward_rows(self, *, input_ids, position_ids, row_indices, cache_seq_indices, attention_mask):
+                del position_ids, cache_seq_indices, attention_mask
+                self.forward_rows_calls += 1
+                self.forward_row_indices.append([int(row) for row in row_indices.cpu().tolist()])
+                logits = torch.full((input_ids.shape[0], 1, 32), -10.0, dtype=torch.float32)
+                for row in range(input_ids.shape[0]):
+                    token_id = int(input_ids[row, 0].item())
+                    logits[row, 0, (token_id + 1) % 32] = 10.0
+                return logits
+
+        def sparse_delta_metadata(token_id: int) -> dict[str, object]:
+            return {
+                "draft_distribution_format": "sparse_nonzero",
+                "draft_distribution_vocab_size": 32,
+                "draft_token_distribution_indices": [[int(token_id)]],
+                "draft_token_distribution_values": [[1.0]],
+            }
+
+        batch_engine = FakeBatchEngine()
+        runner = Qwen3GraphCausalLMRunner(
+            runner_id="graph",
+            tokenizer=SimpleNamespace(pad_token_id=0),
+            model=SimpleNamespace(dtype=torch.float32),
+            engine=ForbiddenSingleEngine(),
+            batch_engine=batch_engine,
+            max_len=32,
+            max_graph_tokens=4,
+            max_graph_batch_size=2,
+            device="cpu",
+        )
+        verifier = SamplingLinearVerifier(model=runner)
+
+        with patch.dict("os.environ", {"SPECPLATFORM_QWEN3_GRAPH_LINEAR_BATCH_SESSION_MAX_GROUP_SIZE": "2"}):
+            first = verifier.verify_requests_batch(
+                [
+                    LinearVerifyRequest(
+                        request_id="req-a",
+                        proposal_id="p0",
+                        prefix_ids=[1, 2, 3],
+                        draft_tokens=[4],
+                        allow_bonus=True,
+                        decoding={"mode": "sampling", "seed": 7, "top_k": 1},
+                        metadata={
+                            "request_id": "req-a",
+                            "proposal_id": "p0",
+                            "target_session_run_id": "run-batch-sampling",
+                            "sampling_target_verify_backend": "target_session",
+                            **sparse_delta_metadata(4),
+                        },
+                    ),
+                    LinearVerifyRequest(
+                        request_id="req-b",
+                        proposal_id="p1",
+                        prefix_ids=[7, 8, 9],
+                        draft_tokens=[10],
+                        allow_bonus=True,
+                        decoding={"mode": "sampling", "seed": 7, "top_k": 1},
+                        metadata={
+                            "request_id": "req-b",
+                            "proposal_id": "p1",
+                            "target_session_run_id": "run-batch-sampling",
+                            "sampling_target_verify_backend": "target_session",
+                            **sparse_delta_metadata(10),
+                        },
+                    ),
+                ],
+                batch_id="sampling-batch-0",
+            )
+            second = verifier.verify_requests_batch(
+                [
+                    LinearVerifyRequest(
+                        request_id="req-a",
+                        proposal_id="p2",
+                        prefix_ids=[1, 2, 3, 4, 5],
+                        draft_tokens=[6],
+                        allow_bonus=True,
+                        decoding={"mode": "sampling", "seed": 7, "top_k": 1},
+                        metadata={
+                            "request_id": "req-a",
+                            "proposal_id": "p2",
+                            "target_session_run_id": "run-batch-sampling",
+                            "sampling_target_verify_backend": "target_session",
+                            **sparse_delta_metadata(6),
+                        },
+                    ),
+                    LinearVerifyRequest(
+                        request_id="req-b",
+                        proposal_id="p3",
+                        prefix_ids=[7, 8, 9, 10, 11],
+                        draft_tokens=[12],
+                        allow_bonus=True,
+                        decoding={"mode": "sampling", "seed": 7, "top_k": 1},
+                        metadata={
+                            "request_id": "req-b",
+                            "proposal_id": "p3",
+                            "target_session_run_id": "run-batch-sampling",
+                            "sampling_target_verify_backend": "target_session",
+                            **sparse_delta_metadata(12),
+                        },
+                    ),
+                ],
+                batch_id="sampling-batch-1",
+            )
+
+        self.assertEqual([response.bonus_token for response in first], [5, 11])
+        self.assertEqual([response.bonus_token for response in second], [7, 13])
+        self.assertTrue(all(response.metadata["sampling_target_tensor_native_verify"] for response in first))
+        self.assertTrue(all(response.metadata["sampling_target_tensor_native_verify"] for response in second))
+        self.assertTrue(first[0].timing["target_forward_events"][0]["metadata"]["response_metadata_compacted"])
+        self.assertNotIn("target_forward_events", first[0].timing["target_forward_events"][0]["metadata"])
+        self.assertNotIn("target_forward_events", first[0].metadata)
+        self.assertNotIn("sampling_trace", first[0].metadata)
+        self.assertTrue(first[0].metadata["sampling_response_metadata_compacted"])
+        self.assertTrue(first[0].metadata["sampling_trace_compacted"])
+        self.assertEqual(first[0].metadata["sampling_trace_count"], 1)
+        self.assertEqual(first[0].metadata["sampling_trace_accepted_count"], 1)
+        self.assertIsNone(first[0].metadata["sampling_trace_rejected_at"])
+        self.assertIn("sampling_trace", first[0].metadata["sampling_response_metadata_removed_keys"])
+        self.assertIn("target_forward_event_count", first[0].metadata)
+        self.assertIn("target_forward_event_kinds", first[0].metadata)
+        self.assertTrue(all(response.metadata["sampling_target_sparse_q_tensor_cached"] for response in first))
+        self.assertTrue(all(response.metadata["sampling_target_sparse_q_tensor_lazy_materialization"] for response in first))
+        self.assertEqual(
+            [response.metadata["sampling_target_sparse_q_tensor_materialized_steps"] for response in first],
+            [[0], [0]],
+        )
+        self.assertTrue(all(response.metadata["sampling_target_accept_scalar_sync_reduced"] for response in first))
+        self.assertTrue(
+            all(response.metadata["sampling_target_accept_trace_scalar_probs_compacted"] for response in first)
+        )
+        self.assertTrue(all(response.metadata["sampling_target_sparse_residual_vectorized"] for response in first))
+        self.assertEqual(
+            [response.metadata["sampling_target_sparse_q_tensor_source"] for response in first],
+            ["sparse_metadata", "sparse_metadata"],
+        )
+        self.assertTrue(all(response.metadata["sampling_target_sparse_p_tensor_verify"] for response in first))
+        self.assertTrue(all(response.metadata["sampling_target_session_batch_verify"] for response in first))
+        self.assertEqual(
+            [response.metadata["sampling_target_verify_backend"] for response in first],
+            ["target_session_batch_qwen3_graph", "target_session_batch_qwen3_graph"],
+        )
+        self.assertEqual(batch_engine.forward_row_indices[0], [0, 1])
+        self.assertTrue(all(response.metadata["target_session_cache_reused"] for response in second))
+        self.assertEqual(
+            [response.metadata["target_session_cache_row_index"] for response in second],
+            [0, 1],
+        )
+
+    def test_qwen3_graph_sampling_lazy_verify_stops_after_rejection(self) -> None:
+        """A rejected classic_spec draft token should not force later draft decode forwards."""
+        import torch
+
+        class ForbiddenSingleEngine:
+            def reset(self) -> None:
+                raise AssertionError("sampling lazy batch verify should use the batch engine")
+
+        class FakeBatchEngine:
+            def __init__(self) -> None:
+                self.prefill_calls = 0
+                self.forward_rows_calls = 0
+                self.forward_row_indices: list[list[int]] = []
+                self.commit_tokens: list[int] = []
+
+            def reset(self) -> None:
+                raise AssertionError("batch session verify should not reset all rows")
+
+            def remove_requests(self, rows) -> None:
+                del rows
+
+            def prefill(self, *, input_ids, position_ids, batch_idx, cache_seq_indices, attention_mask):
+                del position_ids, batch_idx, cache_seq_indices, attention_mask
+                self.prefill_calls += 1
+                tokens = [int(value) for value in input_ids[0].tolist()]
+                logits = torch.full((1, len(tokens), 32), -10.0, dtype=torch.float32)
+                logits[0, -1, (tokens[-1] + 1) % 32] = 10.0
+                return logits
+
+            def forward_rows(self, *, input_ids, position_ids, row_indices, cache_seq_indices, attention_mask):
+                del position_ids, cache_seq_indices, attention_mask
+                self.forward_rows_calls += 1
+                self.forward_row_indices.append([int(row) for row in row_indices.cpu().tolist()])
+                self.commit_tokens.extend(int(value) for value in input_ids[:, 0].cpu().tolist())
+                logits = torch.full((input_ids.shape[0], 1, 32), -10.0, dtype=torch.float32)
+                for row in range(input_ids.shape[0]):
+                    token_id = int(input_ids[row, 0].item())
+                    logits[row, 0, (token_id + 1) % 32] = 10.0
+                return logits
+
+        batch_engine = FakeBatchEngine()
+        runner = Qwen3GraphCausalLMRunner(
+            runner_id="graph",
+            tokenizer=SimpleNamespace(pad_token_id=0),
+            model=SimpleNamespace(dtype=torch.float32),
+            engine=ForbiddenSingleEngine(),
+            batch_engine=batch_engine,
+            max_len=32,
+            max_graph_tokens=4,
+            max_graph_batch_size=2,
+            device="cpu",
+        )
+        verifier = SamplingLinearVerifier(model=runner)
+        binary_body = encode_linear_request_binary_q(
+            LinearVerifyRequest(
+                request_id="req-r",
+                proposal_id="p-reject",
+                prefix_ids=[1, 2, 3],
+                draft_tokens=[9, 10],
+                allow_bonus=True,
+                decoding={"mode": "sampling", "seed": 7, "top_k": 1},
+                metadata={
+                    "draft_distribution_format": "sparse_nonzero",
+                    "draft_distribution_vocab_size": 32,
+                    "draft_token_distribution_indices": [[9], [10]],
+                    "draft_token_distribution_values": [[1.0], [1.0]],
+                },
+            )
+        )
+        self.assertIsNotNone(binary_body)
+        assert binary_body is not None
+        binary_q_metadata = dict(decode_linear_request_binary_q(binary_body).metadata)
+
+        responses = verifier.verify_requests_batch(
+            [
+                LinearVerifyRequest(
+                    request_id="req-r",
+                    proposal_id="p-reject",
+                    prefix_ids=[1, 2, 3],
+                    draft_tokens=[9, 10],
+                    allow_bonus=True,
+                    decoding={"mode": "sampling", "seed": 7, "top_k": 1},
+                    metadata={
+                        "request_id": "req-r",
+                        "proposal_id": "p-reject",
+                        "target_session_run_id": "run-lazy-sampling",
+                        "sampling_target_verify_backend": "target_session",
+                        **binary_q_metadata,
+                    },
+                )
+            ],
+            batch_id="sampling-lazy-reject",
+        )
+
+        response = responses[0]
+        self.assertEqual(response.accepted_prefix_len, 0)
+        self.assertEqual(response.correction_token, 4)
+        self.assertTrue(response.metadata["sampling_target_lazy_exact_verify"])
+        self.assertTrue(response.timing["target_forward_events"][0]["metadata"]["response_metadata_compacted"])
+        self.assertNotIn("target_forward_events", response.timing["target_forward_events"][0]["metadata"])
+        self.assertTrue(response.metadata["sampling_target_sparse_q_tensor_cached"])
+        self.assertTrue(response.metadata["sampling_target_sparse_q_tensor_lazy_materialization"])
+        self.assertEqual(response.metadata["sampling_target_sparse_q_tensor_materialized_steps"], [0])
+        self.assertEqual(response.metadata["sampling_target_sparse_q_tensor_materialized_step_count"], 1)
+        self.assertTrue(response.metadata["sampling_target_accept_scalar_sync_reduced"])
+        self.assertTrue(response.metadata["sampling_target_accept_trace_scalar_probs_compacted"])
+        self.assertTrue(response.metadata["sampling_target_sparse_residual_vectorized"])
+        self.assertEqual(response.metadata["sampling_target_sparse_q_tensor_source"], "binary_flat")
+        self.assertTrue(response.metadata["sampling_target_sparse_p_tensor_verify"])
+        self.assertEqual(response.metadata["sampling_target_lazy_skipped_draft_forwards"], 2)
+        self.assertEqual(response.metadata["target_session_cache_commit_kind"], "append_one")
+        self.assertEqual(batch_engine.forward_rows_calls, 1)
+        self.assertEqual(batch_engine.commit_tokens, [4])
+        self.assertNotIn("target_forward_events", response.metadata)
+        self.assertNotIn("sampling_trace", response.metadata)
+        self.assertTrue(response.metadata["sampling_response_metadata_compacted"])
+        self.assertTrue(response.metadata["sampling_trace_compacted"])
+        self.assertEqual(response.metadata["sampling_trace_count"], 1)
+        self.assertEqual(response.metadata["sampling_trace_accepted_count"], 0)
+        self.assertEqual(response.metadata["sampling_trace_rejected_at"], 0)
+        self.assertIn("sampling_trace", response.metadata["sampling_response_metadata_removed_keys"])
+        self.assertNotIn(
+            "sampling_target_lazy_batch_session_draft_decode",
+            response.metadata["target_forward_event_kinds"],
+        )
 
     def test_qwen3_graph_linear_batch_verify_reuses_per_request_rows(self) -> None:
         """Batched SLED verify should keep one continuous target row per request."""
@@ -2684,6 +3173,164 @@ class CausalLMRunnerInterfaceTest(unittest.TestCase):
         self.assertTrue(cached_result["metadata"]["greedy_kv_cache_reused"])
         self.assertFalse(cached_result["metadata"]["prefill_once"])
         self.assertTrue(cached_result["metadata"]["greedy_kv_cache_seeded"])
+
+    def test_qwen3_graph_sampled_draft_compacts_debug_metadata_but_keeps_sparse_q(self) -> None:
+        """Graph sampled classic draft should keep q, not debug arrays."""
+        from array import array
+        import random
+        import torch
+
+        class FakeGraphEngine:
+            def __init__(self) -> None:
+                self.reset_calls = 0
+                self.prefill_calls: list[dict[str, object]] = []
+                self.forward_calls: list[dict[str, object]] = []
+
+            def reset(self) -> None:
+                self.reset_calls += 1
+
+            def prefill(self, *, input_ids, position_ids, batch_idx, cache_seq_indices, attention_mask):
+                del position_ids, batch_idx, cache_seq_indices, attention_mask
+                self.prefill_calls.append({"input_ids": tuple(int(value) for value in input_ids[0].tolist())})
+                logits = torch.full((1, input_ids.shape[1], 16), -10.0, dtype=torch.float32)
+                logits[0, -1, 3] = 10.0
+                return logits
+
+            def forward(self, *, input_ids, position_ids, cache_batch_indices, cache_seq_indices, attention_mask):
+                del position_ids, cache_batch_indices, cache_seq_indices, attention_mask
+                self.forward_calls.append({"input_ids": tuple(int(value) for value in input_ids[0].tolist())})
+                next_token = 4 if len(self.forward_calls) == 1 else 5
+                logits = torch.full((1, input_ids.shape[1], 16), -10.0, dtype=torch.float32)
+                logits[0, -1, next_token] = 10.0
+                return logits
+
+        engine = FakeGraphEngine()
+        runner = Qwen3GraphCausalLMRunner(
+            runner_id="graph",
+            tokenizer=SimpleNamespace(),
+            model=SimpleNamespace(dtype=torch.float32),
+            engine=engine,
+            max_len=8,
+            max_graph_tokens=4,
+            device="cpu",
+        )
+
+        result = runner.generate_sampled_tokens_graph(
+            prefix_ids=[1, 2],
+            max_tokens=2,
+            request_id="req",
+            proposal_id="proposal",
+            runner_id="draft-graph",
+            decoding={"mode": "sampling", "seed": 7, "temperature": 1.0, "top_k": 1},
+            rng=random.Random(7),
+            metadata={},
+        )
+
+        assert result is not None
+        metadata = result["metadata"]
+        self.assertEqual(result["tokens"], [3, 4])
+        self.assertEqual(metadata["draft_distribution_format"], "sparse_flat_v1")
+        self.assertEqual(metadata["draft_distribution_step_lengths"], [1, 1])
+        self.assertIsInstance(metadata["draft_distribution_flat_indices"], array)
+        self.assertIsInstance(metadata["draft_distribution_flat_values"], array)
+        self.assertEqual(list(metadata["draft_distribution_flat_indices"]), [3, 4])
+        self.assertEqual([round(float(value), 6) for value in metadata["draft_distribution_flat_values"]], [1.0, 1.0])
+        self.assertTrue(metadata["graph_sampled_draft_debug_metadata_compacted"])
+        self.assertTrue(metadata["graph_sampled_draft_debug_avoided_debug_array_build"])
+        self.assertTrue(metadata["draft_sample_trace_compacted"])
+        self.assertEqual(metadata["draft_sample_trace_token_ids"], [3, 4])
+        self.assertNotIn("draft_sample_trace", metadata)
+        self.assertNotIn("draft_token_probs", metadata)
+        self.assertNotIn("draft_token_logprobs", metadata)
+        self.assertEqual(engine.reset_calls, 1)
+        self.assertEqual(len(engine.prefill_calls), 1)
+        self.assertEqual(len(engine.forward_calls), 1)
+        self.assertTrue(metadata["sampled_kv_cache_lazy_seeded"])
+        self.assertFalse(metadata["sampled_kv_cache_seeded"])
+        self.assertEqual(metadata["sampled_kv_cache_token_count"], 3)
+        assert runner._greedy_draft_cache is not None
+        self.assertEqual(runner._greedy_draft_cache["tokens"], (1, 2, 3))
+
+    def test_qwen3_graph_sparse_topk_sampler_returns_typed_q_arrays(self) -> None:
+        from array import array
+        import random
+        import torch
+
+        from specplatform.model.qwen3_graph import _sample_sparse_topk_from_logits
+
+        sample = _sample_sparse_topk_from_logits(
+            torch,
+            torch.tensor([-10.0, 10.0, 8.0]),
+            decoding={"mode": "sampling", "temperature": 1.0, "top_k": 2, "top_p": 1.0},
+            rng=random.Random(0),
+            include_debug=True,
+        )
+
+        self.assertIsInstance(sample["indices"], array)
+        self.assertIsInstance(sample["values"], array)
+        self.assertEqual(list(sample["indices"]), [1, 2])
+        self.assertEqual(sample["token_id"], 1)
+        self.assertAlmostEqual(float(sample["token_prob"]), float(sample["values"][0]), places=6)
+
+    def test_qwen3_graph_sampled_commit_replays_from_lazy_seeded_cache(self) -> None:
+        import torch
+
+        class FakeGraphEngine:
+            def __init__(self) -> None:
+                self.forward_calls: list[dict[str, object]] = []
+
+            def forward(self, *, input_ids, position_ids, cache_batch_indices, cache_seq_indices, attention_mask):
+                del cache_batch_indices, attention_mask
+                self.forward_calls.append(
+                    {
+                        "input_ids": tuple(int(value) for value in input_ids[0].tolist()),
+                        "position_ids": tuple(int(value) for value in position_ids[0].tolist()),
+                        "cache_seq_indices": tuple(int(value) for value in cache_seq_indices.tolist()),
+                    }
+                )
+                logits = torch.full((1, input_ids.shape[1], 16), -10.0, dtype=torch.float32)
+                logits[0, -1, 7 + len(self.forward_calls)] = 10.0
+                return logits
+
+        engine = FakeGraphEngine()
+        runner = Qwen3GraphCausalLMRunner(
+            runner_id="graph",
+            tokenizer=SimpleNamespace(),
+            model=SimpleNamespace(dtype=torch.float32),
+            engine=engine,
+            max_len=8,
+            max_graph_tokens=4,
+            device="cpu",
+        )
+        runner._greedy_draft_cache = {
+            "cache_key": "draft-graph:req",
+            "tokens": (1, 2, 3),
+            "next_logits": torch.zeros(16),
+            "request_id": "req",
+            "runner_id": "draft-graph",
+        }
+
+        metadata = runner.commit_greedy_draft_acceptance(
+            request_id="req",
+            runner_id="draft-graph",
+            prefix_ids=[1, 2],
+            draft_tokens=[3, 4],
+            accepted_tokens=[3, 4],
+            bonus_token=9,
+        )
+
+        self.assertTrue(metadata["greedy_draft_accept_cache_commit"])
+        self.assertTrue(metadata["retargeted_greedy_cache"])
+        self.assertEqual(metadata["common_prefix_len"], 3)
+        self.assertEqual(
+            engine.forward_calls,
+            [
+                {"input_ids": (4,), "position_ids": (3,), "cache_seq_indices": (3,)},
+                {"input_ids": (9,), "position_ids": (4,), "cache_seq_indices": (4,)},
+            ],
+        )
+        assert runner._greedy_draft_cache is not None
+        self.assertEqual(runner._greedy_draft_cache["tokens"], (1, 2, 3, 4, 9))
 
     def test_qwen3_graph_generate_tree_topk_graph_expands_frontier_with_kv_masks(self) -> None:
         """draft-side graph tree expansion should keep frontier KV positions and tree masks explicit."""

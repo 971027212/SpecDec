@@ -21,6 +21,8 @@ from typing import Any
 import yaml
 
 from specplatform.config import load_config
+from specplatform.methods import DEFAULT_METHOD_REGISTRY
+from specplatform.verification import apply_target_only_sampling_baseline_config
 
 
 NETWORK_PROFILES: dict[str, dict[str, Any]] = {
@@ -33,8 +35,16 @@ NETWORK_PROFILES: dict[str, dict[str, Any]] = {
 }
 
 PHASE_CATEGORIES = ("scheduler", "draft", "verify", "accept", "session", "runtime", "other")
-FOUR_METHODS = ("target_only", "specedge_pipeline", "sled_async", "dip_sd")
-SPECULATIVE_METHODS = ("specedge_pipeline", "sled_async", "dip_sd")
+PUBLIC_METHODS = DEFAULT_METHOD_REGISTRY.public_method_names()
+FOUR_METHODS = DEFAULT_METHOD_REGISTRY.default_method_names()
+SPECULATIVE_METHODS = DEFAULT_METHOD_REGISTRY.speculative_method_names()
+TARGET_ONLY_SAMPLING_BASELINE_CAPABILITY = "target_only_sampling_baseline"
+TARGET_ONLY_SAMPLING_BASELINE_METHODS = DEFAULT_METHOD_REGISTRY.method_names_with_platform_capability(
+    TARGET_ONLY_SAMPLING_BASELINE_CAPABILITY
+)
+TARGET_ONLY_SAMPLING_BASELINE_CONFIG_PREFIXES = DEFAULT_METHOD_REGISTRY.config_prefixes_with_platform_capability(
+    TARGET_ONLY_SAMPLING_BASELINE_CAPABILITY
+)
 MATRIX_COMPARISON_PLOT_NAMES = (
     "matrix_runtime_by_method",
     "matrix_runtime_by_depth",
@@ -481,6 +491,7 @@ def _matrix_config(
     if max_new_tokens is not None:
         config.setdefault("generation", {})
         config["generation"]["max_new_tokens"] = int(max_new_tokens)
+    _apply_classic_spec_sampling_baseline(config, methods=methods)
     config.setdefault("draft", {})
     config["draft"]["worker_count"] = worker_count
     config["draft"]["worker_mode"] = worker_mode
@@ -539,6 +550,15 @@ def _matrix_config(
     config["plots"]["disabled"] = disable_plots
     _resolve_matrix_relative_paths(config, base_config_path=base_config_path)
     return config
+
+
+def _apply_classic_spec_sampling_baseline(config: dict[str, Any], *, methods: list[str]) -> None:
+    apply_target_only_sampling_baseline_config(
+        config,
+        methods=methods,
+        sampling_baseline_methods=TARGET_ONLY_SAMPLING_BASELINE_METHODS,
+        method_decoding_keys=TARGET_ONLY_SAMPLING_BASELINE_CONFIG_PREFIXES,
+    )
 
 
 def _resolve_matrix_relative_paths(config: dict[str, Any], *, base_config_path: str | Path | None) -> None:
@@ -3107,13 +3127,13 @@ def _str_list(value: str) -> list[str]:
 
 
 def _validate_public_methods(methods: list[str]) -> None:
-    unsupported = sorted(set(methods) - set(FOUR_METHODS))
+    unsupported = sorted(set(methods) - set(PUBLIC_METHODS))
     if unsupported:
         raise ValueError(
             "Unsupported public method(s): "
             + ", ".join(unsupported)
             + ". This matrix runner only supports the public method surface: "
-            + ", ".join(FOUR_METHODS)
+            + ", ".join(PUBLIC_METHODS)
             + "."
         )
 

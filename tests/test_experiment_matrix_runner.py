@@ -34,6 +34,7 @@ class ExperimentMatrixRunnerTest(unittest.TestCase):
         self.assertEqual(args.methods, "target_only,specedge_pipeline,sled_async,dip_sd")
 
     def test_matrix_rejects_old_public_methods(self) -> None:
+        self.runner._validate_public_methods(["target_only", "classic_spec"])
         with self.assertRaisesRegex(ValueError, "linear.*tree.*public method"):
             self.runner._validate_public_methods(["target_only", "linear", "tree"])
 
@@ -103,6 +104,44 @@ class ExperimentMatrixRunnerTest(unittest.TestCase):
         self.assertEqual(
             self.runner._configured_tree_value(config, "max_budget", requested_value=None),
             6,
+        )
+
+    def test_classic_spec_matrix_uses_sampling_target_only_baseline(self) -> None:
+        config = self.runner._matrix_config(
+            {
+                "run": {},
+                "data": {},
+                "draft": {},
+                "target": {"target_only_baseline": "greedy_next_token_loop"},
+                "generation": {"max_new_tokens": 16},
+                "classic_spec": {
+                    "decoding": {
+                        "mode": "sampling",
+                        "temperature": 1.0,
+                        "top_p": 1.0,
+                        "top_k": 64,
+                    }
+                },
+                "tree": {},
+                "pipeline": {},
+            },
+            run_id="classic-probe",
+            run_output=Path("/tmp/classic-probe"),
+            request_count=2,
+            worker_count=2,
+            worker_mode="shared",
+            worker_speed_profile="homogeneous",
+            depth=None,
+            network_profile_name="observe",
+            methods=["target_only", "classic_spec"],
+            plot_formats="png",
+            disable_plots=True,
+        )
+
+        self.assertEqual(config["target"]["target_only_baseline"], "target_only_sampling")
+        self.assertEqual(
+            config["generation"]["decoding"],
+            {"mode": "sampling", "temperature": 1.0, "top_p": 1.0, "top_k": 64},
         )
 
     def test_sled_queue_overrides_force_online_queue_settings(self) -> None:

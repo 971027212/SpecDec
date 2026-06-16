@@ -61,6 +61,7 @@ class LinearVerifyResponse:
     proposal_id: str
     accepted_prefix_len: int
     verified_tokens: list[int]
+    correction_token: int | None = None
     bonus_token: int | None = None
     decoding: dict[str, Any] = field(default_factory=dict)
     metadata: dict[str, Any] = field(default_factory=dict)
@@ -73,6 +74,7 @@ class LinearVerifyResponse:
             "proposal_id": self.proposal_id,
             "accepted_prefix_len": int(self.accepted_prefix_len),
             "verified_tokens": list(self.verified_tokens),
+            "correction_token": self.correction_token,
             "bonus_token": self.bonus_token,
             "decoding": dict(self.decoding),
             "metadata": dict(self.metadata),
@@ -82,12 +84,14 @@ class LinearVerifyResponse:
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> "LinearVerifyResponse":
         """从 HTTP JSON response 构造响应对象。"""
+        correction_token = payload.get("correction_token")
         bonus_token = payload.get("bonus_token")
         return cls(
             request_id=str(payload["request_id"]),
             proposal_id=str(payload["proposal_id"]),
             accepted_prefix_len=int(payload["accepted_prefix_len"]),
             verified_tokens=[int(token_id) for token_id in payload.get("verified_tokens", [])],
+            correction_token=None if correction_token is None else int(correction_token),
             bonus_token=None if bonus_token is None else int(bonus_token),
             decoding=dict(payload.get("decoding", {})),
             metadata=dict(payload.get("metadata", {})),

@@ -15,10 +15,20 @@ from urllib import request as urllib_request
 from urllib.error import HTTPError, URLError
 
 from specplatform.core import CandidateProposal, RuntimeContext, VerificationResult
+from specplatform.verification.batching import verify_batch_with_chunking
 from specplatform.verification.base import VerifierBackend
-from specplatform.verification.linear import _eos_token_ids, _proposal_prefix_ids, _validate_response_for_request
+from specplatform.verification.linear import _validate_response_for_request
+from specplatform.verification.payload import (
+    compact_linear_verify_transport_metadata,
+)
+from specplatform.verification.request_builder import (
+    build_linear_batch_verify_request,
+    build_linear_verify_request,
+    build_tree_batch_verify_request,
+    build_tree_verify_request,
+)
+from specplatform.verification.result_adapter import linear_verification_result_from_response
 from specplatform.verification.schema import (
-    BatchVerifyItem,
     BatchVerifyRequest,
     BatchVerifyResponse,
     LinearVerifyRequest,
@@ -26,9 +36,8 @@ from specplatform.verification.schema import (
     TreeVerifyRequest,
     TreeVerifyResponse,
 )
+from specplatform.verification.transport import VerifyRequestTransport
 from specplatform.verification.tree import (
-    _eos_token_ids as _tree_eos_token_ids,
-    _proposal_prefix_ids as _tree_proposal_prefix_ids,
     _validate_response_for_request as _validate_tree_response_for_request,
 )
 
@@ -69,15 +78,10 @@ class HttpLinearVerifierClient(VerifierBackend):
         if proposal.shape != "linear":
             raise ValueError("HttpLinearVerifierClient only supports linear proposals.")
 
-        verify_request = LinearVerifyRequest(
-            request_id=proposal.request_id,
-            proposal_id=proposal.proposal_id,
-            prefix_ids=_proposal_prefix_ids(proposal),
-            draft_tokens=list(proposal.tokens),
-            eos_token_ids=_eos_token_ids(proposal, context),
-            allow_bonus=bool(proposal.metadata.get("allow_bonus", True)),
-            decoding=_decoding_for_proposal(proposal, context),
-            metadata=dict(proposal.metadata),
+        verify_request = build_linear_verify_request(
+            proposal,
+            context,
+            metadata_transform=compact_linear_verify_transport_metadata,
         )
         response, timing = self._post_json(verify_request)
         validate_start_ns = perf_counter_ns()
@@ -92,20 +96,13 @@ class HttpLinearVerifierClient(VerifierBackend):
         )
         timing["response_timing"] = dict(response.timing)
         timing["network_or_queue_residual_ms"] = _network_or_queue_residual_ms(timing)
-        return VerificationResult(
-            request_id=proposal.request_id,
-            proposal_id=proposal.proposal_id,
-            shape=proposal.shape,
-            accepted_prefix_len=response.accepted_prefix_len,
-            verified_tokens=list(response.verified_tokens),
-            bonus_token=response.bonus_token,
+        return linear_verification_result_from_response(
+            proposal=proposal,
+            response=response,
+            backend_name=self.backend_name,
             timing=timing,
-            payload=response.to_dict(),
-            metadata={
-                "backend_name": self.backend_name,
-                **dict(response.metadata),
-                "timing": timing,
-            },
+            compact_payload=True,
+            compact_timing_metadata=True,
         )
 
     def verify_batch(
@@ -116,57 +113,37 @@ class HttpLinearVerifierClient(VerifierBackend):
         """用 batch endpoint 验证一组 linear proposals。"""
         if not proposals:
             return []
-        requests = [
-            LinearVerifyRequest(
-                request_id=proposal.request_id,
-                proposal_id=proposal.proposal_id,
-                prefix_ids=_proposal_prefix_ids(proposal),
-                draft_tokens=list(proposal.tokens),
-                eos_token_ids=_eos_token_ids(proposal, context),
-                allow_bonus=bool(proposal.metadata.get("allow_bonus", True)),
-                decoding=_decoding_for_proposal(proposal, context),
-                metadata=dict(proposal.metadata),
-            )
-            for proposal in proposals
-        ]
-        batch_request = BatchVerifyRequest(
-            batch_id=_batch_id_for_proposals(proposals),
-            items=[BatchVerifyItem(kind="linear", request=request) for request in requests],
-            metadata={"proposal_ids": [proposal.proposal_id for proposal in proposals]},
+        batch_request = build_linear_batch_verify_request(
+            proposals,
+            context,
+            metadata_transform=compact_linear_verify_transport_metadata,
         )
-        batch_response, timing = self._post_batch_json(batch_request)
-        responses = [result.response for result in batch_response.results]
+        requests = [item.request for item in batch_request.items]
+        responses, timing, batch_id, batch_response_timing = self._post_linear_batch_json(batch_request)
         if len(responses) != len(requests):
             raise ValueError("Batch linear verifier returned a different number of responses.")
         results: list[VerificationResult] = []
-        for proposal, request, response in zip(proposals, requests, responses):
-            if not isinstance(response, LinearVerifyResponse):
-                raise ValueError("Batch linear verifier returned a non-linear response.")
+        for index, (proposal, request, response) in enumerate(zip(proposals, requests, responses)):
             validate_start_ns = perf_counter_ns()
             _validate_response_for_request(response, request)
             validate_end_ns = perf_counter_ns()
-            result_timing = _timing_for_batch_item(
+            result_timing = _timing_for_batch_item_payload(
                 timing,
-                batch_response=batch_response,
+                batch_id=batch_id,
+                batch_response_timing=batch_response_timing,
                 response_timing=dict(response.timing),
                 validate_start_ns=validate_start_ns,
                 validate_end_ns=validate_end_ns,
+                include_batch_client_events=index == 0,
             )
             results.append(
-                VerificationResult(
-                    request_id=proposal.request_id,
-                    proposal_id=proposal.proposal_id,
-                    shape=proposal.shape,
-                    accepted_prefix_len=response.accepted_prefix_len,
-                    verified_tokens=list(response.verified_tokens),
-                    bonus_token=response.bonus_token,
+                linear_verification_result_from_response(
+                    proposal=proposal,
+                    response=response,
+                    backend_name=self.backend_name,
                     timing=result_timing,
-                    payload=response.to_dict(),
-                    metadata={
-                        "backend_name": self.backend_name,
-                        **dict(response.metadata),
-                        "timing": result_timing,
-                    },
+                    compact_payload=True,
+                    compact_timing_metadata=True,
                 )
             )
         return results
@@ -175,12 +152,13 @@ class HttpLinearVerifierClient(VerifierBackend):
         """用标准库发 JSON 请求，减少服务端/客户端额外依赖。"""
         url = f"{self.base_url.rstrip('/')}/{self.endpoint.lstrip('/')}"
         serialize_start_ns = perf_counter_ns()
-        body = json.dumps(verify_request.to_dict()).encode("utf-8")
+        encoded_request = VerifyRequestTransport(allow_binary_q=True).encode_linear(verify_request)
+        body = encoded_request.body
         serialize_end_ns = perf_counter_ns()
         http_request = urllib_request.Request(
             url,
             data=body,
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": encoded_request.content_type},
             method="POST",
         )
         http_start_ns = perf_counter_ns()
@@ -209,6 +187,7 @@ class HttpLinearVerifierClient(VerifierBackend):
                         "url": url,
                         "request_bytes": len(body),
                         "response_bytes": len(raw),
+                        "binary_q_transport": bool(encoded_request.binary_q_transport),
                         "modeled_upload_ms": self.transport_profile.upload_ms(len(body)),
                         "modeled_downlink_ms": self.transport_profile.downlink_ms(len(raw)),
                     },
@@ -222,7 +201,37 @@ class HttpLinearVerifierClient(VerifierBackend):
     def _post_batch_json(self, batch_request: BatchVerifyRequest) -> tuple[BatchVerifyResponse, dict[str, Any]]:
         """发送 JSON batch 请求。"""
         url = f"{self.base_url.rstrip('/')}/{self.batch_endpoint.lstrip('/')}"
-        return _post_batch_json(url, batch_request, self.timeout_s, self.transport_profile, "verify")
+        return _post_batch_json(
+            url,
+            batch_request,
+            self.timeout_s,
+            self.transport_profile,
+            "verify",
+            allow_binary_q=True,
+        )
+
+    def _post_linear_batch_json(
+        self,
+        batch_request: BatchVerifyRequest,
+    ) -> tuple[list[LinearVerifyResponse], dict[str, Any], str, dict[str, Any]]:
+        url = f"{self.base_url.rstrip('/')}/{self.batch_endpoint.lstrip('/')}"
+        payload, timing = _post_batch_payload_json(
+            url,
+            batch_request,
+            self.timeout_s,
+            self.transport_profile,
+            "verify",
+            allow_binary_q=True,
+        )
+        batch_id = str(payload["batch_id"])
+        batch_response_timing = dict(payload.get("timing") or {})
+        responses: list[LinearVerifyResponse] = []
+        for raw_result in list(payload.get("results") or []):
+            result = dict(raw_result)
+            if str(result.get("kind")) != "linear":
+                raise ValueError("Batch linear verifier returned a non-linear response.")
+            responses.append(LinearVerifyResponse.from_dict(dict(result.get("response") or {})))
+        return responses, timing, batch_id, batch_response_timing
 
 
 @dataclass
@@ -328,16 +337,7 @@ class HttpTreeVerifierClient(VerifierBackend):
         if proposal.shape != "tree" or proposal.tree is None:
             raise ValueError("HttpTreeVerifierClient only supports tree proposals.")
 
-        verify_request = TreeVerifyRequest(
-            request_id=proposal.request_id,
-            proposal_id=proposal.proposal_id,
-            prefix_ids=_tree_proposal_prefix_ids(proposal),
-            tree=proposal.tree,
-            eos_token_ids=_tree_eos_token_ids(proposal, context),
-            allow_bonus=bool(proposal.metadata.get("allow_bonus", True)),
-            decoding=_decoding_for_proposal(proposal, context),
-            metadata=dict(proposal.metadata),
-        )
+        verify_request = build_tree_verify_request(proposal, context)
         response, timing = self._post_json(verify_request)
         validate_start_ns = perf_counter_ns()
         _validate_tree_response_for_request(response, verify_request)
@@ -375,41 +375,21 @@ class HttpTreeVerifierClient(VerifierBackend):
         context: RuntimeContext | None = None,
     ) -> list[VerificationResult]:
         """用 batch endpoint 验证一组 tree proposals。"""
-        max_batch_items = None if self.max_batch_items is None else int(self.max_batch_items)
-        if max_batch_items is not None and max_batch_items > 0 and len(proposals) > max_batch_items:
-            chunks = [
-                proposals[index : index + max_batch_items]
-                for index in range(0, len(proposals), max_batch_items)
-            ]
-            results: list[VerificationResult] = []
-            for chunk_index, chunk in enumerate(chunks):
-                for result in self.verify_batch(chunk, context):
-                    result.timing["client_batch_chunk_index"] = chunk_index
-                    result.timing["client_batch_chunk_count"] = len(chunks)
-                    result.timing["client_batch_original_size"] = len(proposals)
-                    result.timing["client_batch_max_items"] = max_batch_items
-                    results.append(result)
-            return results
-        if len(proposals) <= 1:
-            return [self.verify_proposal(proposal, context) for proposal in proposals]
-        requests = [
-            TreeVerifyRequest(
-                request_id=proposal.request_id,
-                proposal_id=proposal.proposal_id,
-                prefix_ids=_tree_proposal_prefix_ids(proposal),
-                tree=proposal.tree,
-                eos_token_ids=_tree_eos_token_ids(proposal, context),
-                decoding=_decoding_for_proposal(proposal, context),
-                allow_bonus=bool(proposal.metadata.get("allow_bonus", True)),
-                metadata=dict(proposal.metadata),
-            )
-            for proposal in proposals
-        ]
-        batch_request = BatchVerifyRequest(
-            batch_id=_batch_id_for_proposals(proposals),
-            items=[BatchVerifyItem(kind="tree", request=request) for request in requests],
-            metadata={"proposal_ids": [proposal.proposal_id for proposal in proposals]},
+        return verify_batch_with_chunking(
+            proposals,
+            context,
+            verify_single=self.verify_proposal,
+            verify_many=self._verify_batch_uncapped,
+            max_batch_items=self.max_batch_items,
         )
+
+    def _verify_batch_uncapped(
+        self,
+        proposals: list[CandidateProposal],
+        context: RuntimeContext | None = None,
+    ) -> list[VerificationResult]:
+        batch_request = build_tree_batch_verify_request(proposals, context)
+        requests = [item.request for item in batch_request.items]
         batch_response, timing = self._post_batch_json(batch_request)
         responses = [result.response for result in batch_response.results]
         if len(responses) != len(requests):
@@ -531,32 +511,11 @@ def _network_or_queue_residual_ms(timing: dict[str, Any]) -> float | None:
         if event.get("phase") == "verify.http_total":
             http_total = float(event.get("duration_ms", 0.0))
             break
+    if http_total is None and timing.get("client_http_total_ms") is not None:
+        http_total = float(timing.get("client_http_total_ms") or 0.0)
     if http_total is None:
         return None
     return http_total - float(server_total)
-
-
-def _batch_id_for_proposals(proposals: list[CandidateProposal]) -> str:
-    return "batch:" + ",".join(proposal.proposal_id for proposal in proposals)
-
-
-def _decoding_for_proposal(proposal: CandidateProposal, context: RuntimeContext | None) -> dict[str, Any]:
-    decoding = dict(proposal.metadata.get("decoding") or {})
-    if context is not None:
-        decoding = {
-            **dict(context.run_config.get("decoding") or {}),
-            **dict(context.method_config.get("decoding") or {}),
-            **decoding,
-        }
-        for key in ("decoding_mode", "temperature", "top_p", "top_k", "seed"):
-            target_key = "mode" if key == "decoding_mode" else key
-            if target_key in decoding:
-                continue
-            if key in context.run_config:
-                decoding[target_key] = context.run_config[key]
-            if key in context.method_config:
-                decoding[target_key] = context.method_config[key]
-    return {key: value for key, value in decoding.items() if value is not None}
 
 
 def _modeled_transfer_ms(byte_count: int, mbps: float | None) -> float | None:
@@ -593,17 +552,47 @@ def _timing_for_batch_item(
     response_timing: dict[str, Any],
     validate_start_ns: int,
     validate_end_ns: int,
+    include_batch_client_events: bool = True,
+) -> dict[str, Any]:
+    return _timing_for_batch_item_payload(
+        batch_timing,
+        batch_id=batch_response.batch_id,
+        batch_response_timing=dict(batch_response.timing),
+        response_timing=response_timing,
+        validate_start_ns=validate_start_ns,
+        validate_end_ns=validate_end_ns,
+        include_batch_client_events=include_batch_client_events,
+    )
+
+
+def _timing_for_batch_item_payload(
+    batch_timing: dict[str, Any],
+    *,
+    batch_id: str,
+    batch_response_timing: dict[str, Any],
+    response_timing: dict[str, Any],
+    validate_start_ns: int,
+    validate_end_ns: int,
+    include_batch_client_events: bool = True,
 ) -> dict[str, Any]:
     timing = dict(batch_timing)
     merged_response_timing = {
-        **dict(batch_response.timing),
+        **dict(batch_response_timing),
         **dict(response_timing),
-        "batch_id": batch_response.batch_id,
+        "batch_id": batch_id,
     }
-    timing["client_events"] = [
-        *list(batch_timing.get("client_events", [])),
-        _client_event("verify.response_validate", validate_start_ns, validate_end_ns),
-    ]
+    batch_client_events = list(batch_timing.get("client_events", []))
+    if include_batch_client_events:
+        timing["client_events"] = [
+            *batch_client_events,
+            _client_event("verify.response_validate", validate_start_ns, validate_end_ns),
+        ]
+    else:
+        timing["client_events"] = [
+            _client_event("verify.response_validate", validate_start_ns, validate_end_ns),
+        ]
+        timing["batch_client_events_compacted"] = True
+        timing["batch_client_event_count"] = len(batch_client_events)
     timing["response_timing"] = merged_response_timing
     timing["network_or_queue_residual_ms"] = _network_or_queue_residual_ms(timing)
     return timing
@@ -615,14 +604,37 @@ def _post_batch_json(
     timeout_s: float,
     transport_profile: TransportProfile,
     phase_prefix: str,
+    *,
+    allow_binary_q: bool = False,
 ) -> tuple[BatchVerifyResponse, dict[str, Any]]:
+    payload, timing = _post_batch_payload_json(
+        url,
+        batch_request,
+        timeout_s,
+        transport_profile,
+        phase_prefix,
+        allow_binary_q=allow_binary_q,
+    )
+    return BatchVerifyResponse.from_dict(payload), timing
+
+
+def _post_batch_payload_json(
+    url: str,
+    batch_request: BatchVerifyRequest,
+    timeout_s: float,
+    transport_profile: TransportProfile,
+    phase_prefix: str,
+    *,
+    allow_binary_q: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]]:
     serialize_start_ns = perf_counter_ns()
-    body = json.dumps(batch_request.to_dict()).encode("utf-8")
+    encoded_request = VerifyRequestTransport(allow_binary_q=allow_binary_q).encode_batch(batch_request)
+    body = encoded_request.body
     serialize_end_ns = perf_counter_ns()
     http_request = urllib_request.Request(
         url,
         data=body,
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": encoded_request.content_type},
         method="POST",
     )
     http_start_ns = perf_counter_ns()
@@ -637,7 +649,6 @@ def _post_batch_json(
         raise RuntimeError(f"Failed to reach HTTP batch verifier at {url}: {exc}") from exc
     deserialize_start_ns = perf_counter_ns()
     payload: dict[str, Any] = json.loads(raw.decode("utf-8"))
-    response = BatchVerifyResponse.from_dict(payload)
     deserialize_end_ns = perf_counter_ns()
     timing = {
         **_transport_timing(len(body), len(raw), transport_profile),
@@ -653,6 +664,7 @@ def _post_batch_json(
                     "response_bytes": len(raw),
                     "batch_id": batch_request.batch_id,
                     "batch_size": len(batch_request.items),
+                    "binary_q_transport": bool(encoded_request.binary_q_transport),
                     "modeled_upload_ms": transport_profile.upload_ms(len(body)),
                     "modeled_downlink_ms": transport_profile.downlink_ms(len(raw)),
                 },
@@ -661,7 +673,7 @@ def _post_batch_json(
         ],
     }
     _attach_client_duration_fields(timing, phase_prefix)
-    return response, timing
+    return payload, timing
 
 
 def _attach_client_duration_fields(timing: dict[str, Any], phase_prefix: str) -> None:

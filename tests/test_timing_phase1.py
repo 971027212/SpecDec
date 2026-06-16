@@ -3,6 +3,7 @@
 import csv
 import tempfile
 import unittest
+from array import array
 from dataclasses import fields
 from pathlib import Path
 
@@ -114,6 +115,75 @@ class TimingPhase1Test(unittest.TestCase):
         self.assertEqual(event.span_kind, "leaf")
         self.assertEqual(event.measured_duration_ms, 100.0)
         self.assertEqual(event.attributed_duration_ms, 100.0)
+
+    def test_event_from_span_compacts_classic_spec_q_payload(self) -> None:
+        """Timing events should not duplicate large classic_spec q arrays."""
+        recorder = TimingRecorder(clock=ScriptedClock([]))
+        span = TimingSpan(
+            span_id="span_q",
+            phase="draft.generate",
+            method="classic_spec",
+            plan_id="plan0",
+            start_ns=0,
+            end_ns=1_000_000,
+            metadata={
+                "draft_distribution_format": "sparse_nonzero",
+                "draft_distribution_vocab_size": 16,
+                "draft_token_distribution_indices": [[1, 4], [2]],
+                "draft_token_distribution_values": [[0.6, 0.4], [1.0]],
+                "draft_token_probs": [0.6, 1.0],
+            },
+        )
+
+        event = event_from_span(
+            span,
+            event_id_factory=recorder.next_event_id,
+            span_kind="leaf",
+            attribution="request",
+        )
+
+        self.assertNotIn("draft_token_distribution_indices", event.metadata)
+        self.assertNotIn("draft_token_distribution_values", event.metadata)
+        self.assertTrue(event.metadata["draft_distribution_payload_compacted"])
+        self.assertEqual(event.metadata["draft_distribution_step_count"], 2)
+        self.assertEqual(event.metadata["draft_distribution_nonzero_count"], 3)
+        self.assertEqual(event.metadata["draft_distribution_max_step_nonzero_count"], 2)
+        self.assertEqual(event.metadata["draft_distribution_vocab_size"], 16)
+        self.assertEqual(event.metadata["draft_token_probs"], [0.6, 1.0])
+
+    def test_event_from_span_compacts_flat_classic_spec_q_payload(self) -> None:
+        """Flat sparse q arrays should also stay out of timing events."""
+        recorder = TimingRecorder(clock=ScriptedClock([]))
+        span = TimingSpan(
+            span_id="span_flat_q",
+            phase="draft.generate",
+            method="classic_spec",
+            plan_id="plan0",
+            start_ns=0,
+            end_ns=1_000_000,
+            metadata={
+                "draft_distribution_format": "sparse_flat_v1",
+                "draft_distribution_vocab_size": 16,
+                "draft_distribution_step_lengths": [2, 1],
+                "draft_distribution_flat_indices": array("i", [1, 4, 2]),
+                "draft_distribution_flat_values": array("f", [0.6, 0.4, 1.0]),
+            },
+        )
+
+        event = event_from_span(
+            span,
+            event_id_factory=recorder.next_event_id,
+            span_kind="leaf",
+            attribution="request",
+        )
+
+        self.assertNotIn("draft_distribution_flat_indices", event.metadata)
+        self.assertNotIn("draft_distribution_flat_values", event.metadata)
+        self.assertEqual(event.metadata["draft_distribution_step_lengths"], [2, 1])
+        self.assertTrue(event.metadata["draft_distribution_payload_compacted"])
+        self.assertEqual(event.metadata["draft_distribution_step_count"], 2)
+        self.assertEqual(event.metadata["draft_distribution_nonzero_count"], 3)
+        self.assertEqual(event.metadata["draft_distribution_max_step_nonzero_count"], 2)
 
     def test_batch_attribution_links_to_parent_span(self) -> None:
         """batch verifier 耗时应平均归因到每个 request。"""

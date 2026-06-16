@@ -18,15 +18,27 @@ from specplatform.metrics.plots import (
     write_timing_charts,
 )
 from specplatform.metrics.summary import format_summary_markdown, summarize_events, summarize_phase_views
+from specplatform.metrics.speculation import (
+    VerificationMetricsSummary,
+    summarize_verification_metrics,
+    target_forward_calls_for_result,
+    verify_batch_size_for_result,
+    verify_http_total_ms_for_result,
+)
 
 __all__ = [
     "EventLogger",
     "SINGLE_RESULT_CHART_NAMES",
     "TIMING_CHART_MODES",
+    "VerificationMetricsSummary",
     "build_timing_audit",
     "format_summary_markdown",
     "summarize_events",
     "summarize_phase_views",
+    "summarize_verification_metrics",
+    "target_forward_calls_for_result",
+    "verify_batch_size_for_result",
+    "verify_http_total_ms_for_result",
     "write_phase_events_csv",
     "write_phase_summary_csv",
     "write_request_results_json",

@@ -2,10 +2,21 @@ from __future__ import annotations
 
 """TimingSpan 到 PhaseEvent 的转换。"""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sized
+from typing import Any
 
 from specplatform.core import PhaseEvent
 from specplatform.timing.span import TimingSpan
+
+
+_DRAFT_Q_PAYLOAD_KEYS = {
+    "draft_token_distribution_indices",
+    "draft_token_distribution_values",
+    "draft_token_distributions",
+    "draft_distributions",
+    "draft_distribution_flat_indices",
+    "draft_distribution_flat_values",
+}
 
 
 def phase_category(phase: str) -> str:
@@ -24,6 +35,73 @@ def phase_category(phase: str) -> str:
         "plot",
     }
     return prefix if prefix in known else "runtime"
+
+
+def compact_event_metadata(metadata: dict[str, Any] | None) -> dict[str, Any]:
+    """Drop large classic-spec q payloads from timing events, keeping audit summaries."""
+    compacted = dict(metadata or {})
+    present_payload_keys = sorted(key for key in _DRAFT_Q_PAYLOAD_KEYS if key in compacted)
+    if not present_payload_keys:
+        return compacted
+
+    summary = _draft_q_payload_summary(compacted)
+    for key in present_payload_keys:
+        compacted.pop(key, None)
+    compacted.update(summary)
+    compacted["draft_distribution_payload_compacted"] = True
+    compacted["draft_distribution_payload_keys_removed"] = present_payload_keys
+    return compacted
+
+
+def _draft_q_payload_summary(metadata: dict[str, Any]) -> dict[str, Any]:
+    summary: dict[str, Any] = {}
+    raw_indices = metadata.get("draft_token_distribution_indices")
+    raw_values = metadata.get("draft_token_distribution_values")
+    if isinstance(raw_indices, list):
+        step_count = len(raw_indices)
+        nonzero_count = sum(len(list(step_indices)) for step_indices in raw_indices)
+        summary["draft_distribution_step_count"] = int(step_count)
+        summary["draft_distribution_nonzero_count"] = int(nonzero_count)
+        summary["draft_distribution_max_step_nonzero_count"] = (
+            max((len(list(step_indices)) for step_indices in raw_indices), default=0)
+            if step_count
+            else 0
+        )
+    elif isinstance(raw_values, list):
+        step_count = len(raw_values)
+        nonzero_count = sum(len(list(step_values)) for step_values in raw_values)
+        summary["draft_distribution_step_count"] = int(step_count)
+        summary["draft_distribution_nonzero_count"] = int(nonzero_count)
+        summary["draft_distribution_max_step_nonzero_count"] = (
+            max((len(list(step_values)) for step_values in raw_values), default=0)
+            if step_count
+            else 0
+        )
+
+    raw_full = metadata.get("draft_token_distributions") or metadata.get("draft_distributions")
+    if isinstance(raw_full, list):
+        summary.setdefault("draft_distribution_step_count", len(raw_full))
+        if raw_full and isinstance(raw_full[0], list):
+            summary.setdefault("draft_distribution_vocab_size", len(raw_full[0]))
+
+    raw_step_lengths = metadata.get("draft_distribution_step_lengths")
+    raw_flat_indices = metadata.get("draft_distribution_flat_indices")
+    raw_flat_values = metadata.get("draft_distribution_flat_values")
+    if isinstance(raw_step_lengths, list) and (_has_len(raw_flat_indices) or _has_len(raw_flat_values)):
+        step_lengths = [int(length) for length in raw_step_lengths]
+        summary["draft_distribution_step_count"] = len(step_lengths)
+        summary["draft_distribution_nonzero_count"] = sum(step_lengths)
+        summary["draft_distribution_max_step_nonzero_count"] = max(step_lengths, default=0)
+
+    if "draft_distribution_vocab_size" in metadata:
+        summary["draft_distribution_vocab_size"] = int(metadata.get("draft_distribution_vocab_size") or 0)
+    if "draft_distribution_format" in metadata:
+        summary["draft_distribution_format"] = metadata.get("draft_distribution_format")
+    return summary
+
+
+def _has_len(value: Any) -> bool:
+    return isinstance(value, Sized) and not isinstance(value, (str, bytes, bytearray, memoryview, dict))
 
 
 def event_from_span(
@@ -64,7 +142,7 @@ def event_from_span(
         tokens_out=tokens_out,
         start_ns=span.start_ns,
         end_ns=span.end_ns,
-        metadata={**dict(span.metadata), **dict(metadata or {})},
+        metadata=compact_event_metadata({**dict(span.metadata), **dict(metadata or {})}),
     )
 
 
@@ -107,5 +185,5 @@ def attribution_event_from_span(
         tokens_out=tokens_out,
         start_ns=span.start_ns,
         end_ns=span.end_ns,
-        metadata={**dict(span.metadata), **dict(metadata or {})},
+        metadata=compact_event_metadata({**dict(span.metadata), **dict(metadata or {})}),
     )

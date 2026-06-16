@@ -14,6 +14,7 @@ import subprocess
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from pathlib import Path
 from time import perf_counter_ns
@@ -30,9 +31,12 @@ from specplatform.draft import (
     draft_worker_configs_from_settings,
 )
 from specplatform.methods import (
+    ClassicSpecCandidateStrategy,
+    DEFAULT_METHOD_REGISTRY,
     DiPSDPlanningPolicy,
     GreedyPrefixAcceptancePolicy,
     LinearCandidateStrategy,
+    MethodRecipe,
     OfficialSpecEdgeDraftState,
     SLEDAsyncDraftPolicy,
     SLEDAsyncReconcilePolicy,
@@ -77,16 +81,24 @@ from specplatform.verification import (
     HttpLinearVerifierPoolClient,
     HttpTreeVerifierClient,
     TransportProfile,
+    apply_target_only_sampling_baseline_config,
+    default_target_only_baseline,
+    target_only_backend_matches,
 )
 
 
-FOUR_METHODS = (
-    "target_only",
-    "specedge_pipeline",
-    "sled_async",
-    "dip_sd",
+PUBLIC_METHODS = DEFAULT_METHOD_REGISTRY.public_method_names()
+DEFAULT_METHODS = DEFAULT_METHOD_REGISTRY.default_method_names()
+SPECULATIVE_METHODS = DEFAULT_METHOD_REGISTRY.speculative_method_names()
+FOUR_METHODS = DEFAULT_METHODS
+SUPPORTED_METHODS = set(PUBLIC_METHODS)
+TARGET_ONLY_SAMPLING_BASELINE_CAPABILITY = "target_only_sampling_baseline"
+TARGET_ONLY_SAMPLING_BASELINE_METHODS = DEFAULT_METHOD_REGISTRY.method_names_with_platform_capability(
+    TARGET_ONLY_SAMPLING_BASELINE_CAPABILITY
 )
-SUPPORTED_METHODS = set(FOUR_METHODS)
+TARGET_ONLY_SAMPLING_BASELINE_CONFIG_PREFIXES = DEFAULT_METHOD_REGISTRY.config_prefixes_with_platform_capability(
+    TARGET_ONLY_SAMPLING_BASELINE_CAPABILITY
+)
 AUTO_SINGLE_FULL_PREFILL_TREE_MODES = {
     "auto_single_full_prefill",
     "single_full_prefill",
@@ -146,6 +158,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--use-sample-prompts", action="store_true")
     parser.add_argument("--max-new-tokens", type=int, default=None)
     parser.add_argument("--draft-tokens", type=int, default=None)
+    parser.add_argument("--classic-spec-max-draft-tokens", type=int, default=None)
+    parser.add_argument("--classic-spec-linear-verify-backend", default=None)
     parser.add_argument("--tree-max-depth", type=int, default=None)
     parser.add_argument("--tree-branch-width", type=int, default=None)
     parser.add_argument("--tree-max-budget", type=int, default=None)
@@ -243,180 +257,23 @@ def main() -> None:
     method_outputs: dict[str, dict[str, list[int]]] = {}
     method_results: dict[str, RuntimeRunResult] = {}
 
-    if "target_only" in methods:
-        _maybe_reset_target_cache(settings, "target_only")
-        target_result = _run_target_only(settings, prompts, eos_token_ids, setup_events)
-        method_outputs["target_only"] = _outputs_by_request(target_result)
-        method_results["target_only"] = target_result
-        _write_method_artifacts(
-            result=target_result,
-            output_dir=output_root / "target_only",
-            render_plots=not settings["no_plots"],
-            plot_formats=settings["plot_formats"],
-            metadata=_metadata(settings, "target_only", prompts, target_result),
+    for method in methods:
+        result = _run_recipe_method(
+            settings=settings,
+            method=method,
+            prompts=prompts,
+            eos_token_ids=eos_token_ids,
+            setup_events=setup_events,
+            draft_registry=draft_registry,
         )
-
-    if "specedge_pipeline" in methods:
-        _maybe_reset_target_cache(settings, "specedge_pipeline")
-        transport_profile = _transport_profile(settings)
-        if _low_parallelism_linear_fallback_enabled(
-            settings,
-            "specedge",
-            request_count=len(prompts),
-            worker_count=len(draft_registry.runners_for("greedy")),
-        ):
-            pipeline_result = _run_low_parallelism_linear_fallback_method(
-                settings=settings,
-                method="specedge_pipeline",
-                prompts=prompts,
-                eos_token_ids=eos_token_ids,
-                setup_events=setup_events,
-                draft_runners=draft_registry.runners_for("greedy"),
-                verifier=_linear_verifier(settings, transport_profile),
-                max_tokens=settings["draft_tokens"],
-            )
-        else:
-            pipeline_result = _run_pipeline_method(
-                settings=settings,
-                method="specedge_pipeline",
-                prompts=prompts,
-                eos_token_ids=eos_token_ids,
-                setup_events=setup_events,
-                draft_runners=draft_registry.runners_for("tree"),
-                verifier=HttpTreeVerifierClient(
-                    base_url=settings["target_url"],
-                    transport_profile=transport_profile,
-                    max_batch_items=settings["tree_max_verify_batch_items"],
-                ),
-                budget=DraftBudget(max_tokens=settings["tree_max_depth"], max_branches=settings["tree_branch_width"]),
-                method_config={
-                    "min_depth": settings["pipeline_min_depth"],
-                    "max_depth": settings["pipeline_max_depth"],
-                    "max_branch_width": settings["tree_branch_width"],
-                    "max_budget": settings["tree_max_budget"],
-                    "proactive_enabled": settings["specedge_proactive_enabled"],
-                    "proactive_max_depth": settings["pipeline_proactive_depth"],
-                    "proactive_branch_width": settings["tree_branch_width"],
-                    "proactive_max_budget": settings["tree_max_budget"],
-                    "disable_bonus": False,
-                    "force_root_guard": settings["specedge_force_root_guard"],
-                    "guard_tree_root_mismatch": settings["specedge_guard_tree_root_mismatch"],
-                    "root_guard_substitute_only": settings["specedge_root_guard_substitute_only"],
-                    "force_tree_choice_guard": settings["specedge_force_tree_choice_guard"],
-                    "proactive_force_root_guard": settings["specedge_proactive_force_root_guard"],
-                    "proactive_force_tree_choice_guard": settings["specedge_proactive_force_tree_choice_guard"],
-                    "repair_tree_path_choices": settings["specedge_repair_tree_path_choices"],
-                    "repair_tree_branch_choices": settings["specedge_repair_tree_branch_choices"],
-                    "repair_tree_mismatch_choices": settings["specedge_repair_tree_mismatch_choices"],
-                    "repair_tree_single_child_choices": settings["specedge_repair_tree_single_child_choices"],
-                    "repair_tree_leaf_bonus_choices": settings["specedge_repair_tree_leaf_bonus_choices"],
-                    "repair_tree_path_include_root": settings["specedge_repair_tree_path_include_root"],
-                    "target_tree_verify_mode": settings["target_tree_verify_mode"],
-                },
-            )
-        method_outputs["specedge_pipeline"] = _outputs_by_request(pipeline_result)
-        method_results["specedge_pipeline"] = pipeline_result
+        method_outputs[method] = _outputs_by_request(result)
+        method_results[method] = result
         _write_method_artifacts(
-            result=pipeline_result,
-            output_dir=output_root / "specedge_pipeline",
+            result=result,
+            output_dir=output_root / method,
             render_plots=not settings["no_plots"],
             plot_formats=settings["plot_formats"],
-            metadata=_metadata(settings, "specedge_pipeline", prompts, pipeline_result),
-        )
-
-    if "dip_sd" in methods:
-        _maybe_reset_target_cache(settings, "dip_sd")
-        transport_profile = _transport_profile(settings)
-        if _low_parallelism_linear_fallback_enabled(
-            settings,
-            "dip_sd",
-            request_count=len(prompts),
-            worker_count=len(draft_registry.runners_for("greedy")),
-        ):
-            dip_sd_result = _run_low_parallelism_linear_fallback_method(
-                settings=settings,
-                method="dip_sd",
-                prompts=prompts,
-                eos_token_ids=eos_token_ids,
-                setup_events=setup_events,
-                draft_runners=draft_registry.runners_for("greedy"),
-                verifier=_linear_verifier(settings, transport_profile),
-                max_tokens=settings["draft_tokens"],
-            )
-        else:
-            dip_sd_result = _run_distributed_pipeline_method(
-                settings=settings,
-                method="dip_sd",
-                prompts=prompts,
-                eos_token_ids=eos_token_ids,
-                setup_events=setup_events,
-                draft_runners=draft_registry.runners_for("greedy"),
-                candidate_strategy=LinearCandidateStrategy(proposal_prefix="dip-sd-linear"),
-                acceptance_policy=_linear_acceptance_policy(settings),
-                verifier=_linear_verifier(settings, transport_profile),
-                budget=DraftBudget(max_tokens=settings["dip_sd_max_draft_length"], max_branches=1),
-                method_config=_dip_sd_method_config(settings),
-                planning_policy=DiPSDPlanningPolicy(
-                    max_draft_length=settings["dip_sd_max_draft_length"],
-                    initial_draft_length=settings["dip_sd_initial_draft_length"],
-                    min_batch_count=settings["dip_sd_min_batch_count"],
-                    max_batch_count=settings["dip_sd_max_batch_count"],
-                    single_batch_small_request_threshold=settings["dip_sd_single_batch_small_request_threshold"],
-                    default_acceptance=settings["dip_sd_alpha"],
-                    default_comm_latency_ms=settings["dip_sd_comm_latency_ms"],
-                    default_draft_c=settings["dip_sd_draft_c"],
-                    default_draft_beta=settings["dip_sd_draft_beta"],
-                    solver_mode=settings["dip_sd_solver"],
-                    plan_cache_enabled=settings["dip_sd_plan_cache_enabled"],
-                ),
-            )
-        method_outputs["dip_sd"] = _outputs_by_request(dip_sd_result)
-        method_results["dip_sd"] = dip_sd_result
-        _write_method_artifacts(
-            result=dip_sd_result,
-            output_dir=output_root / "dip_sd",
-            render_plots=not settings["no_plots"],
-            plot_formats=settings["plot_formats"],
-            metadata=_metadata(settings, "dip_sd", prompts, dip_sd_result),
-        )
-
-    if "sled_async" in methods:
-        _maybe_reset_target_cache(settings, "sled_async")
-        transport_profile = _transport_profile(settings)
-        if _low_parallelism_linear_fallback_enabled(
-            settings,
-            "sled",
-            request_count=len(prompts),
-            worker_count=len(draft_registry.runners_for("greedy")),
-        ):
-            sled_async_result = _run_low_parallelism_linear_fallback_method(
-                settings=settings,
-                method="sled_async",
-                prompts=prompts,
-                eos_token_ids=eos_token_ids,
-                setup_events=setup_events,
-                draft_runners=draft_registry.runners_for("greedy"),
-                verifier=_linear_verifier(settings, transport_profile),
-                max_tokens=settings["draft_tokens"],
-            )
-        else:
-            sled_async_result = _run_sled_async_method(
-                settings=settings,
-                method="sled_async",
-                prompts=prompts,
-                eos_token_ids=eos_token_ids,
-                setup_events=setup_events,
-                draft_runners=draft_registry.runners_for("greedy"),
-                verifier=_linear_verifier(settings, transport_profile),
-            )
-        method_outputs["sled_async"] = _outputs_by_request(sled_async_result)
-        method_results["sled_async"] = sled_async_result
-        _write_method_artifacts(
-            result=sled_async_result,
-            output_dir=output_root / "sled_async",
-            render_plots=not settings["no_plots"],
-            plot_formats=settings["plot_formats"],
-            metadata=_metadata(settings, "sled_async", prompts, sled_async_result),
+            metadata=_metadata(settings, method, prompts, result),
         )
 
     summary = _build_combined_summary(method_outputs, method_results=method_results)
@@ -438,13 +295,154 @@ def main() -> None:
 def _validate_public_methods(methods: list[str]) -> None:
     unsupported = sorted(set(methods) - SUPPORTED_METHODS)
     if unsupported:
-        supported = ", ".join(FOUR_METHODS)
+        supported = ", ".join(PUBLIC_METHODS)
         rejected = ", ".join(unsupported)
         raise ValueError(
             f"Unsupported public method(s): {rejected}. "
             f"This runner only supports the public method surface: {supported}. "
             "Linear/tree helpers remain internal building blocks."
         )
+
+
+def _run_recipe_method(
+    *,
+    settings: dict[str, Any],
+    method: str,
+    prompts: list[PromptSpec],
+    eos_token_ids: list[int],
+    setup_events: list[PhaseEvent],
+    draft_registry: DraftWorkerRegistry,
+) -> RuntimeRunResult:
+    """Build and run a public method from its registered recipe."""
+    recipe = DEFAULT_METHOD_REGISTRY.get_recipe(method)
+    _maybe_reset_target_cache(settings, method)
+    if recipe.runtime == "target_only":
+        return _run_target_only(settings, prompts, eos_token_ids, setup_events)
+    if recipe.runtime == "sync":
+        return _run_sync_recipe_method(
+            recipe=recipe,
+            settings=settings,
+            method=method,
+            prompts=prompts,
+            eos_token_ids=eos_token_ids,
+            setup_events=setup_events,
+            draft_runners=draft_registry.runners_for("greedy"),
+        )
+    if recipe.runtime == "async_overlap":
+        fallback = _run_low_parallelism_linear_fallback_for_recipe(
+            recipe=recipe,
+            settings=settings,
+            method=method,
+            prompts=prompts,
+            eos_token_ids=eos_token_ids,
+            setup_events=setup_events,
+            draft_registry=draft_registry,
+        )
+        if fallback is not None:
+            return fallback
+        return _run_async_recipe_method(
+            recipe=recipe,
+            settings=settings,
+            method=method,
+            prompts=prompts,
+            eos_token_ids=eos_token_ids,
+            setup_events=setup_events,
+            draft_registry=draft_registry,
+        )
+    if recipe.runtime == "distributed_stage":
+        fallback = _run_low_parallelism_linear_fallback_for_recipe(
+            recipe=recipe,
+            settings=settings,
+            method=method,
+            prompts=prompts,
+            eos_token_ids=eos_token_ids,
+            setup_events=setup_events,
+            draft_registry=draft_registry,
+        )
+        if fallback is not None:
+            return fallback
+        return _run_distributed_recipe_method(
+            recipe=recipe,
+            settings=settings,
+            method=method,
+            prompts=prompts,
+            eos_token_ids=eos_token_ids,
+            setup_events=setup_events,
+            draft_registry=draft_registry,
+        )
+    raise ValueError(f"No runtime factory registered for method recipe: {recipe.name}")
+
+
+def _run_low_parallelism_linear_fallback_for_recipe(
+    *,
+    recipe: MethodRecipe,
+    settings: dict[str, Any],
+    method: str,
+    prompts: list[PromptSpec],
+    eos_token_ids: list[int],
+    setup_events: list[PhaseEvent],
+    draft_registry: DraftWorkerRegistry,
+) -> RuntimeRunResult | None:
+    method_prefix = recipe.config_prefix
+    if method_prefix not in {"specedge", "sled", "dip_sd"}:
+        return None
+    transport_profile = _transport_profile(settings)
+    if not _low_parallelism_linear_fallback_enabled(
+        settings,
+        method_prefix,
+        request_count=len(prompts),
+        worker_count=len(draft_registry.runners_for("greedy")),
+    ):
+        return None
+    return _run_low_parallelism_linear_fallback_method(
+        settings=settings,
+        method=method,
+        prompts=prompts,
+        eos_token_ids=eos_token_ids,
+        setup_events=setup_events,
+        draft_runners=draft_registry.runners_for("greedy"),
+        verifier=_linear_verifier(settings, transport_profile),
+        max_tokens=settings["draft_tokens"],
+    )
+
+
+def _run_distributed_recipe_method(
+    *,
+    recipe: MethodRecipe,
+    settings: dict[str, Any],
+    method: str,
+    prompts: list[PromptSpec],
+    eos_token_ids: list[int],
+    setup_events: list[PhaseEvent],
+    draft_registry: DraftWorkerRegistry,
+    ) -> RuntimeRunResult:
+    draft_runners = _draft_runners_for_recipe(draft_registry, recipe)
+    component_state: dict[str, Any] = (
+        {"classic_spec_dynamic_state": {}} if recipe.name == "classic_spec" else {}
+    )
+    method_config = _prepare_method_config_for_recipe(
+        settings=settings,
+        recipe=recipe,
+        method_config=_method_config_for_recipe(settings, recipe),
+        component_state=component_state,
+        request_count=len(prompts),
+    )
+    budget = _draft_budget_for_recipe(settings, recipe)
+    return _run_distributed_pipeline_method(
+        settings=settings,
+        method=method,
+        prompts=prompts,
+        eos_token_ids=eos_token_ids,
+        setup_events=setup_events,
+        draft_runners=draft_runners,
+        candidate_strategy=_candidate_strategy_for_recipe(settings, recipe, component_state),
+        acceptance_policy=_acceptance_policy_for_recipe(settings, recipe, component_state),
+        scheduler=_scheduler_for_recipe(recipe, budget),
+        verifier=_verifier_for_recipe(settings, recipe),
+        budget=budget,
+        method_config=method_config,
+        planning_policy=_planning_policy_for_recipe(settings, recipe, budget, component_state),
+    )
 
 
 def _low_parallelism_linear_fallback_enabled(
@@ -466,6 +464,15 @@ def _low_parallelism_linear_fallback_enabled(
 
 def _settings(args: argparse.Namespace, config: dict[str, Any]) -> dict[str, Any]:
     """合并 YAML 和 CLI 参数；CLI 非空值覆盖 YAML。"""
+    configured_methods = _value(args.methods, config, ("run", "methods"), list(FOUR_METHODS))
+    method_names = [str(method) for method in as_list(configured_methods, item_type=str)]
+    config = deepcopy(config)
+    apply_target_only_sampling_baseline_config(
+        config,
+        methods=method_names,
+        sampling_baseline_methods=TARGET_ONLY_SAMPLING_BASELINE_METHODS,
+        method_decoding_keys=TARGET_ONLY_SAMPLING_BASELINE_CONFIG_PREFIXES,
+    )
     run_id = _value(args.run_id, config, ("run", "id"), "3090_a100_specedge_smoke")
     output_dir = _value(args.output_dir, config, ("run", "output_dir"), f"experiments/{run_id}")
     target_session_namespace = get_in(config, ("run", "target_session_namespace"), None)
@@ -523,6 +530,14 @@ def _settings(args: argparse.Namespace, config: dict[str, Any]) -> dict[str, Any
     base_dip_sd_draft_beta = float(get_in(config, ("dip_sd", "draft_beta"), 33.8151))
     base_dip_sd_verify_c = float(get_in(config, ("dip_sd", "verify_c"), 1.2077e-11))
     base_dip_sd_verify_beta = float(get_in(config, ("dip_sd", "verify_beta"), 95.1074))
+    decoding = _decoding_settings(config)
+    classic_spec_decoding = _classic_spec_decoding_settings(config, base_decoding=decoding)
+    configured_target_only_baseline = get_in(config, ("target", "target_only_baseline"), None)
+    default_baseline = default_target_only_baseline(
+        decoding=decoding,
+        methods=method_names,
+        sampling_baseline_methods=TARGET_ONLY_SAMPLING_BASELINE_METHODS,
+    )
     return {
         "run_id": run_id,
         "target_session_namespace": str(target_session_namespace),
@@ -543,8 +558,8 @@ def _settings(args: argparse.Namespace, config: dict[str, Any]) -> dict[str, Any
         ),
         "target_linear_verify_backend": target_linear_verify_backend,
         "target_only_baseline": str(
-            get_in(config, ("target", "target_only_baseline"), "target_only_kv_decode")
-            or "target_only_kv_decode"
+            configured_target_only_baseline
+            or default_baseline
         ),
         "dip_sd_linear_verify_backend": dip_sd_linear_verify_backend,
         "target_linear_batch_session_max_group_size": target_linear_batch_session_max_group_size,
@@ -558,8 +573,80 @@ def _settings(args: argparse.Namespace, config: dict[str, Any]) -> dict[str, Any
         "sample_count": int(_value(args.sample_count, config, ("data", "sample_count"), 8)),
         "use_sample_prompts": bool(args.use_sample_prompts or get_in(config, ("data", "use_sample_prompts"), False)),
         "max_new_tokens": int(_value(args.max_new_tokens, config, ("generation", "max_new_tokens"), 16)),
-        "decoding": _decoding_settings(config),
+        "decoding": decoding,
+        "classic_spec_decoding": classic_spec_decoding,
         "draft_tokens": int(_value(args.draft_tokens, config, ("linear", "draft_tokens"), 4)),
+        "classic_spec_max_draft_tokens": int(
+            _value(
+                args.classic_spec_max_draft_tokens,
+                config,
+                ("classic_spec", "max_draft_tokens"),
+                get_in(config, ("linear", "draft_tokens"), 4),
+            )
+        ),
+        "classic_spec_allow_bonus": bool(get_in(config, ("classic_spec", "allow_bonus"), True)),
+        "classic_spec_require_sparse_q": bool(
+            get_in(
+                config,
+                ("classic_spec", "require_sparse_q"),
+                get_in(config, ("classic_spec", "classic_spec_require_sparse_q"), False),
+            )
+        ),
+        "classic_spec_draft_distribution_transport": str(
+            get_in(
+                config,
+                ("classic_spec", "draft_distribution_transport"),
+                get_in(config, ("classic_spec", "classic_spec_draft_distribution_transport"), "auto"),
+            )
+        ),
+        "classic_spec_dynamic_lookahead_enabled": bool(
+            get_in(
+                config,
+                ("classic_spec", "dynamic_lookahead", "enabled"),
+                get_in(config, ("classic_spec", "dynamic_lookahead_enabled"), False),
+            )
+        ),
+        "classic_spec_dynamic_lookahead_min_tokens": int(
+            get_in(
+                config,
+                ("classic_spec", "dynamic_lookahead", "min_tokens"),
+                get_in(config, ("classic_spec", "dynamic_lookahead_min_tokens"), 1),
+            )
+        ),
+        "classic_spec_dynamic_lookahead_initial_tokens": int(
+            get_in(
+                config,
+                ("classic_spec", "dynamic_lookahead", "initial_tokens"),
+                get_in(config, ("classic_spec", "dynamic_lookahead_initial_tokens"), get_in(config, ("classic_spec", "max_draft_tokens"), 4)),
+            )
+        ),
+        "classic_spec_dynamic_lookahead_max_tokens": int(
+            get_in(
+                config,
+                ("classic_spec", "dynamic_lookahead", "max_tokens"),
+                get_in(config, ("classic_spec", "dynamic_lookahead_max_tokens"), get_in(config, ("classic_spec", "max_draft_tokens"), 4)),
+            )
+        ),
+        "classic_spec_dynamic_lookahead_increase": int(
+            get_in(
+                config,
+                ("classic_spec", "dynamic_lookahead", "increase"),
+                get_in(config, ("classic_spec", "dynamic_lookahead_increase"), 2),
+            )
+        ),
+        "classic_spec_dynamic_lookahead_decrease": int(
+            get_in(
+                config,
+                ("classic_spec", "dynamic_lookahead", "decrease"),
+                get_in(config, ("classic_spec", "dynamic_lookahead_decrease"), 1),
+            )
+        ),
+        "classic_spec_linear_verify_backend": _value(
+            args.classic_spec_linear_verify_backend,
+            config,
+            ("classic_spec", "linear_verify_backend"),
+            None,
+        ),
         "tree_max_depth": int(_value(args.tree_max_depth, config, ("tree", "max_depth"), 2)),
         "tree_branch_width": int(_value(args.tree_branch_width, config, ("tree", "branch_width"), 2)),
         "tree_max_budget": int(_value(args.tree_max_budget, config, ("tree", "max_budget"), 8)),
@@ -837,7 +924,7 @@ def _settings(args: argparse.Namespace, config: dict[str, Any]) -> dict[str, Any
         "draft_workers": raw_workers,
         "draft_registry_audit": dict(get_in(config, ("draft", "audit"), {}) or {}),
         "allow_backend_fallback": not bool(args.no_backend_fallback or get_in(config, ("draft", "disable_backend_fallback"), False)),
-        "methods": _value(args.methods, config, ("run", "methods"), list(FOUR_METHODS)),
+        "methods": configured_methods,
         "output_dir": output_dir,
         "plot_formats": tuple(
             part.strip()
@@ -984,6 +1071,16 @@ def _decoding_settings(config: dict[str, Any]) -> dict[str, Any]:
         value = get_in(config, ("generation", key), get_in(config, (key,), None))
         if value is not None and key not in decoding:
             decoding[key] = value
+    return {key: value for key, value in decoding.items() if value is not None}
+
+
+def _classic_spec_decoding_settings(config: dict[str, Any], *, base_decoding: dict[str, Any]) -> dict[str, Any]:
+    decoding = {
+        **dict(base_decoding or {}),
+        **dict(get_in(config, ("classic_spec", "decoding"), {}) or {}),
+    }
+    if "mode" not in decoding:
+        decoding["mode"] = "sampling"
     return {key: value for key, value in decoding.items() if value is not None}
 
 
@@ -1257,17 +1354,22 @@ def _warmup_draft_types(methods: list[str], *, settings: dict[str, Any]) -> list
     if configured is not None:
         return [str(draft_type) for draft_type in configured]
 
-    method_set = {str(method) for method in methods}
     draft_types: list[str] = []
 
     def add_draft_type(draft_type: str) -> None:
         if draft_type not in draft_types:
             draft_types.append(draft_type)
 
-    if method_set & {"dip_sd", "sled_async"}:
-        add_draft_type("greedy")
-    if "specedge_pipeline" in method_set:
-        add_draft_type("official_tree" if settings.get("specedge_official", True) else "tree")
+    registry_draft_types = list(DEFAULT_METHOD_REGISTRY.warmup_draft_types_for(methods))
+    ordered_draft_types = [
+        *[draft_type for draft_type in ("greedy", "tree") if draft_type in registry_draft_types],
+        *[draft_type for draft_type in registry_draft_types if draft_type not in {"greedy", "tree"}],
+    ]
+    for draft_type in ordered_draft_types:
+        if draft_type == "tree" and "specedge_pipeline" in methods and settings.get("specedge_official", True):
+            add_draft_type("official_tree")
+        else:
+            add_draft_type(draft_type)
     return draft_types
 
 
@@ -1495,6 +1597,8 @@ def _run_target_only(
                 metadata={
                     "batch_id": f"{settings['run_id']}:target_only",
                     "target_only_baseline": settings["target_only_baseline"],
+                    "decoding": dict(settings.get("decoding") or {}),
+                    "decoding_mode": dict(settings.get("decoding") or {}).get("mode"),
                 },
             )
             _validate_target_only_backend(settings, response)
@@ -1540,6 +1644,7 @@ def _run_runtime_method(
     budget: DraftBudget,
     method_config: dict[str, Any],
     planning_policy: Any | None = None,
+    scheduler: Any | None = None,
 ) -> RuntimeRunResult:
     """运行一个 RuntimeEngine 方法，并把 setup event 放到事件开头。"""
     recorder = TimingRecorder()
@@ -1627,6 +1732,408 @@ def _run_low_parallelism_linear_fallback_method(
     )
 
 
+def _run_sync_recipe_method(
+    *,
+    recipe: MethodRecipe,
+    settings: dict[str, Any],
+    method: str,
+    prompts: list[PromptSpec],
+    eos_token_ids: list[int],
+    setup_events: list[PhaseEvent],
+    draft_runners: dict[str, Any],
+) -> RuntimeRunResult:
+    """Run a sync recipe by constructing its registered components."""
+    max_tokens = _sync_recipe_max_draft_tokens(settings, recipe)
+    return _run_runtime_method(
+        settings=settings,
+        method=method,
+        prompts=prompts,
+        eos_token_ids=eos_token_ids,
+        setup_events=setup_events,
+        draft_runners=draft_runners,
+        candidate_strategy=_candidate_strategy_for_recipe(settings, recipe),
+        acceptance_policy=_acceptance_policy_for_recipe(settings, recipe),
+        verifier=_verifier_for_recipe(settings, recipe),
+        budget=DraftBudget(max_tokens=max_tokens, max_branches=1),
+        method_config=_method_config_for_recipe(settings, recipe),
+    )
+
+
+def _run_async_recipe_method(
+    *,
+    recipe: MethodRecipe,
+    settings: dict[str, Any],
+    method: str,
+    prompts: list[PromptSpec],
+    eos_token_ids: list[int],
+    setup_events: list[PhaseEvent],
+    draft_registry: DraftWorkerRegistry,
+) -> RuntimeRunResult:
+    """Run an async-overlap recipe by constructing its registered components."""
+    draft_runners = _draft_runners_for_recipe(draft_registry, recipe)
+    if recipe.name == "sled_async" and settings.get("sled_strict") and settings.get("sled_enable_fallback_release"):
+        raise ValueError("Strict sled_async cannot enable local fallback release.")
+    recorder = TimingRecorder()
+    first_runner = next(iter(draft_runners.values()))
+    sessions = [
+        GenerationSession(
+            request_id=prompt.request_id,
+            prompt_ids=prompt.prompt_ids,
+            max_new_tokens=settings["max_new_tokens"],
+            max_len=getattr(first_runner.model, "max_len", 32768),
+            eos_token_ids=eos_token_ids,
+        )
+        for prompt in prompts
+    ]
+    budget = _draft_budget_for_recipe(settings, recipe)
+    component_state = _component_state_for_recipe(settings, recipe, sessions)
+    method_config = _prepare_method_config_for_recipe(
+        settings=settings,
+        recipe=recipe,
+        method_config=_method_config_for_recipe(settings, recipe),
+        component_state=component_state,
+        request_count=len(sessions),
+    )
+    engine = AsyncPipelineRuntimeEngine(
+        candidate_strategy=_candidate_strategy_for_recipe(settings, recipe, component_state),
+        acceptance_policy=_acceptance_policy_for_recipe(settings, recipe, component_state),
+        scheduler=_scheduler_for_recipe(recipe, budget),
+        verifier=_verifier_for_recipe(settings, recipe),
+        proactive_policy=_proactive_policy_for_recipe(settings, recipe, component_state),
+        reconcile_policy=_reconcile_policy_for_recipe(recipe, component_state),
+        planning_policy=_planning_policy_for_recipe(settings, recipe, budget, component_state),
+        timing_recorder=recorder,
+        max_verify_workers=_max_verify_workers_for_recipe(settings, recipe),
+    )
+    result = engine.run(
+        run_id=f"{settings['run_id']}:{method}",
+        sessions=sessions,
+        draft_runners=draft_runners,
+        context=RuntimeContext(
+            run_config=_run_config_for_recipe(
+                settings=settings,
+                recipe=recipe,
+                method=method,
+                eos_token_ids=eos_token_ids,
+                method_config=method_config,
+                draft_worker_count=len(draft_runners),
+            ),
+            method_config=method_config,
+            backend_info=_backend_info_for_recipe(settings, recipe),
+        ),
+    )
+    result.events.events[0:0] = list(setup_events)
+    return result
+
+
+def _draft_runners_for_recipe(draft_registry: DraftWorkerRegistry, recipe: MethodRecipe) -> dict[str, Any]:
+    if recipe.draft_strategy in {"linear_greedy", "confidence_linear"}:
+        return draft_registry.runners_for("greedy")
+    if recipe.draft_strategy == "specedge_tree":
+        return draft_registry.runners_for("tree")
+    raise ValueError(f"Unsupported draft runner type for {recipe.name}: {recipe.draft_strategy}")
+
+
+def _component_state_for_recipe(
+    settings: dict[str, Any],
+    recipe: MethodRecipe,
+    sessions: list[GenerationSession],
+) -> dict[str, Any]:
+    if recipe.name == "classic_spec":
+        return {
+            "classic_spec_dynamic_state": {
+                session.request_id: int(
+                    settings.get(
+                        "classic_spec_dynamic_lookahead_initial_tokens",
+                        settings.get("classic_spec_max_draft_tokens", 4),
+                    )
+                )
+                for session in sessions
+            }
+        }
+    if recipe.name == "specedge_pipeline" and settings.get("specedge_official", True):
+        return {
+            "official_specedge_state": OfficialSpecEdgeDraftState(
+                max_batch_size=max(1, len(sessions)),
+                draft_worker_id="specedge-official-draft",
+            )
+        }
+    return {}
+
+
+def _specedge_official_state(component_state: dict[str, Any] | None) -> OfficialSpecEdgeDraftState | None:
+    state = dict(component_state or {}).get("official_specedge_state")
+    if state is None:
+        return None
+    if not isinstance(state, OfficialSpecEdgeDraftState):
+        raise TypeError("official_specedge_state must be an OfficialSpecEdgeDraftState.")
+    return state
+
+
+def _candidate_strategy_for_recipe(
+    settings: dict[str, Any],
+    recipe: MethodRecipe,
+    component_state: dict[str, Any] | None = None,
+) -> Any:
+    if recipe.draft_strategy == "linear_greedy":
+        prefix = recipe.name.replace("_", "-")
+        return LinearCandidateStrategy(proposal_prefix=f"{prefix}-linear")
+    if recipe.draft_strategy == "classic_spec_sample":
+        return ClassicSpecCandidateStrategy(
+            proposal_prefix="classic-spec-official",
+            dynamic_state=dict(component_state or {}).get("classic_spec_dynamic_state"),
+        )
+    if recipe.draft_strategy == "confidence_linear":
+        return SLEDDynamicCandidateStrategy(
+            proposal_prefix="sled-linear",
+            confidence_threshold=float(settings["sled_confidence_threshold"]),
+        )
+    if recipe.draft_strategy == "specedge_tree":
+        official_state = _specedge_official_state(component_state)
+        if official_state is not None:
+            return SpecEdgeOfficialCandidateStrategy(
+                state=official_state,
+                default_max_budget=settings["tree_max_budget"],
+                default_max_branch_width=settings["tree_branch_width"],
+            )
+        return SpecEdgeTreeCandidateStrategy(
+            default_max_budget=settings["tree_max_budget"],
+            default_max_branch_width=settings["tree_branch_width"],
+        )
+    raise ValueError(f"Unsupported draft strategy for {recipe.name}: {recipe.draft_strategy}")
+
+
+def _acceptance_policy_for_recipe(
+    settings: dict[str, Any],
+    recipe: MethodRecipe,
+    component_state: dict[str, Any] | None = None,
+) -> Any:
+    if recipe.acceptance_policy == "greedy_prefix":
+        return _linear_acceptance_policy(settings)
+    if recipe.acceptance_policy == "sampling_prefix":
+        return SamplingPrefixAcceptancePolicy(
+            dynamic_state=dict(component_state or {}).get("classic_spec_dynamic_state"),
+        )
+    if recipe.acceptance_policy == "tree_accept":
+        official_state = _specedge_official_state(component_state)
+        if official_state is not None:
+            return SpecEdgeOfficialAcceptancePolicy(state=official_state)
+        return SpecEdgeTreeAcceptancePolicy()
+    raise ValueError(f"Unsupported acceptance policy for {recipe.name}: {recipe.acceptance_policy}")
+
+
+def _verifier_for_recipe(settings: dict[str, Any], recipe: MethodRecipe) -> Any:
+    if recipe.verify_strategy == "linear_batch":
+        return _linear_verifier(settings, _transport_profile(settings))
+    if recipe.verify_strategy == "tree_batch":
+        return HttpTreeVerifierClient(
+            base_url=settings["target_url"],
+            transport_profile=_transport_profile(settings),
+            max_batch_items=settings["tree_max_verify_batch_items"],
+        )
+    raise ValueError(f"Unsupported verify strategy for {recipe.name}: {recipe.verify_strategy}")
+
+
+def _method_config_for_recipe(settings: dict[str, Any], recipe: MethodRecipe) -> dict[str, Any]:
+    if recipe.name == "classic_spec":
+        return _classic_spec_method_config(settings)
+    if recipe.name == "sled_async":
+        return _sled_method_config(settings)
+    if recipe.name == "specedge_pipeline":
+        return _specedge_method_config(settings)
+    if recipe.name == "dip_sd":
+        return _dip_sd_method_config(settings)
+    raise ValueError(f"No method_config builder registered for recipe: {recipe.name}")
+
+
+def _sync_recipe_max_draft_tokens(settings: dict[str, Any], recipe: MethodRecipe) -> int:
+    if recipe.name == "classic_spec":
+        return max(1, int(settings["classic_spec_max_draft_tokens"]))
+    return max(1, int(settings["draft_tokens"]))
+
+
+def _draft_budget_for_recipe(settings: dict[str, Any], recipe: MethodRecipe) -> DraftBudget:
+    if recipe.name == "classic_spec":
+        return DraftBudget(max_tokens=max(1, int(settings["classic_spec_max_draft_tokens"])), max_branches=1)
+    if recipe.name == "sled_async":
+        return DraftBudget(max_tokens=settings["sled_max_speculation_tokens"], max_branches=1)
+    if recipe.name == "specedge_pipeline":
+        return DraftBudget(max_tokens=settings["tree_max_depth"], max_branches=settings["tree_branch_width"])
+    if recipe.name == "dip_sd":
+        return DraftBudget(max_tokens=settings["dip_sd_max_draft_length"], max_branches=1)
+    return DraftBudget(max_tokens=max(1, int(settings["draft_tokens"])), max_branches=1)
+
+
+def _scheduler_for_recipe(recipe: MethodRecipe, budget: DraftBudget) -> Any:
+    if recipe.scheduler_strategy in {"round_robin", "sled_static_queue", "tree_budget", "dip_sd_stage"}:
+        return RoundRobinRequestScheduler(default_budget=budget)
+    raise ValueError(f"Unsupported scheduler strategy for {recipe.name}: {recipe.scheduler_strategy}")
+
+
+def _planning_policy_for_recipe(
+    settings: dict[str, Any],
+    recipe: MethodRecipe,
+    budget: DraftBudget,
+    component_state: dict[str, Any] | None = None,
+) -> Any | None:
+    if recipe.scheduler_strategy == "round_robin":
+        return None
+    if recipe.scheduler_strategy == "sled_static_queue":
+        return SLEDPlanningPolicy(
+            min_depth=settings["pipeline_min_depth"],
+            max_depth=settings["pipeline_max_depth"],
+            max_speculation_tokens=settings["sled_max_speculation_tokens"],
+            target_batch_size=settings["sled_batch_size"],
+            confidence_threshold=settings["sled_confidence_threshold"],
+        )
+    if recipe.scheduler_strategy == "tree_budget":
+        return SpecEdgePipelinePlanningPolicy(
+            min_depth=settings["pipeline_min_depth"],
+            max_depth=settings["pipeline_max_depth"],
+            initial_depth=int(budget.max_tokens),
+            official_state=_specedge_official_state(component_state),
+        )
+    if recipe.scheduler_strategy == "dip_sd_stage":
+        return DiPSDPlanningPolicy(
+            max_draft_length=settings["dip_sd_max_draft_length"],
+            initial_draft_length=settings["dip_sd_initial_draft_length"],
+            min_batch_count=settings["dip_sd_min_batch_count"],
+            max_batch_count=settings["dip_sd_max_batch_count"],
+            single_batch_small_request_threshold=settings["dip_sd_single_batch_small_request_threshold"],
+            default_acceptance=settings["dip_sd_alpha"],
+            default_comm_latency_ms=settings["dip_sd_comm_latency_ms"],
+            default_draft_c=settings["dip_sd_draft_c"],
+            default_draft_beta=settings["dip_sd_draft_beta"],
+            solver_mode=settings["dip_sd_solver"],
+            plan_cache_enabled=settings["dip_sd_plan_cache_enabled"],
+        )
+    raise ValueError(f"Unsupported planning policy for {recipe.name}: {recipe.scheduler_strategy}")
+
+
+def _proactive_policy_for_recipe(
+    settings: dict[str, Any],
+    recipe: MethodRecipe,
+    component_state: dict[str, Any] | None = None,
+) -> Any:
+    if recipe.proactive_strategy == "confidence_tail":
+        return SLEDAsyncDraftPolicy(
+            default_max_tokens=settings["sled_async_proactive_tokens"],
+            confidence_threshold=settings["sled_confidence_threshold"],
+        )
+    if recipe.proactive_strategy == "specedge_tree":
+        official_state = _specedge_official_state(component_state)
+        if official_state is not None:
+            return SpecEdgeOfficialProactiveDraftPolicy(
+                state=official_state,
+                default_max_depth=settings["pipeline_proactive_depth"],
+                default_max_branch_width=settings["tree_branch_width"],
+                default_max_budget=settings["tree_max_budget"],
+            )
+        return SpecEdgeProactiveDraftPolicy(
+            default_max_depth=settings["pipeline_proactive_depth"],
+            default_max_branch_width=settings["tree_branch_width"],
+            default_max_budget=settings["tree_max_budget"],
+        )
+    raise ValueError(f"Unsupported proactive strategy for {recipe.name}: {recipe.proactive_strategy}")
+
+
+def _reconcile_policy_for_recipe(
+    recipe: MethodRecipe,
+    component_state: dict[str, Any] | None = None,
+) -> Any:
+    if recipe.reconcile_strategy == "prefix_reuse":
+        return SLEDAsyncReconcilePolicy()
+    if recipe.reconcile_strategy == "tree_reconcile":
+        official_state = _specedge_official_state(component_state)
+        if official_state is not None:
+            return SpecEdgeOfficialReconcilePolicy(state=official_state)
+        return SpecEdgeReconcilePolicy()
+    raise ValueError(f"Unsupported reconcile strategy for {recipe.name}: {recipe.reconcile_strategy}")
+
+
+def _max_verify_workers_for_recipe(settings: dict[str, Any], recipe: MethodRecipe) -> int:
+    if recipe.name == "sled_async":
+        return max(1, min(4, len(settings.get("target_urls") or []) + int(settings["sled_retry_count"] or 0)))
+    return 1
+
+
+def _prepare_method_config_for_recipe(
+    *,
+    settings: dict[str, Any],
+    recipe: MethodRecipe,
+    method_config: dict[str, Any],
+    component_state: dict[str, Any],
+    request_count: int,
+) -> dict[str, Any]:
+    if recipe.name != "specedge_pipeline":
+        return method_config
+    requested_tree_verify_mode = method_config.get(
+        "target_tree_verify_mode",
+        settings.get("target_tree_verify_mode"),
+    )
+    target_tree_verify_mode = _resolve_target_tree_verify_mode(
+        requested_tree_verify_mode,
+        request_count,
+    )
+    return {
+        **dict(method_config),
+        "official_specedge_state": _specedge_official_state(component_state) is not None,
+        "target_tree_verify_mode": target_tree_verify_mode,
+        "target_tree_verify_mode_requested": requested_tree_verify_mode,
+    }
+
+
+def _run_config_for_recipe(
+    *,
+    settings: dict[str, Any],
+    recipe: MethodRecipe,
+    method: str,
+    eos_token_ids: list[int],
+    method_config: dict[str, Any],
+    draft_worker_count: int,
+) -> dict[str, Any]:
+    run_config = {
+        "run_id": f"{settings['run_id']}:{method}",
+        "target_session_run_id": f"{settings['target_session_namespace']}:{method}",
+        "decoding": dict(settings.get("decoding") or {}),
+        "method": method,
+        "eos_token_ids": eos_token_ids,
+        "draft_worker_count": draft_worker_count,
+    }
+    if recipe.verify_strategy == "tree_batch":
+        run_config.update(
+            {
+                "target_tree_verify_mode": method_config.get("target_tree_verify_mode"),
+                "target_tree_verify_mode_requested": method_config.get(
+                    "target_tree_verify_mode_requested"
+                ),
+            }
+        )
+    else:
+        run_config.update(
+            {
+                "target_linear_verify_backend": method_config.get(
+                    "target_linear_verify_backend",
+                    settings["target_linear_verify_backend"],
+                ),
+                "target_linear_batch_session_max_group_size": settings[
+                    "target_linear_batch_session_max_group_size"
+                ],
+            }
+        )
+    return run_config
+
+
+def _backend_info_for_recipe(settings: dict[str, Any], recipe: MethodRecipe) -> dict[str, Any]:
+    backend_info = {
+        "target_placement": "a100",
+        "target_host": settings["target_url"],
+    }
+    if recipe.verify_strategy == "linear_batch":
+        backend_info["target_urls"] = list(settings.get("target_urls") or [settings["target_url"]])
+    return backend_info
+
+
 def _run_distributed_pipeline_method(
     *,
     settings: dict[str, Any],
@@ -1641,6 +2148,7 @@ def _run_distributed_pipeline_method(
     budget: DraftBudget,
     method_config: dict[str, Any],
     planning_policy: Any | None = None,
+    scheduler: Any | None = None,
 ) -> RuntimeRunResult:
     """运行通用 distributed draft / central batch verify pipeline runtime。"""
     recorder = TimingRecorder()
@@ -1658,7 +2166,7 @@ def _run_distributed_pipeline_method(
     engine = DistributedBatchPipelineRuntimeEngine(
         candidate_strategy=candidate_strategy,
         acceptance_policy=acceptance_policy,
-        scheduler=RoundRobinRequestScheduler(default_budget=budget),
+        scheduler=scheduler or RoundRobinRequestScheduler(default_budget=budget),
         verifier=verifier,
         planning_policy=planning_policy,
         timing_recorder=recorder,
@@ -1785,154 +2293,62 @@ def _dip_sd_method_config(settings: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _run_pipeline_method(
-    *,
-    settings: dict[str, Any],
-    method: str,
-    prompts: list[PromptSpec],
-    eos_token_ids: list[int],
-    setup_events: list[PhaseEvent],
-    draft_runners: dict[str, Any],
-    verifier: Any,
-    budget: DraftBudget,
-    method_config: dict[str, Any],
-) -> RuntimeRunResult:
-    """运行异步 SpecEdge pipeline 方法，并把 setup event 放到事件开头。"""
-    recorder = TimingRecorder()
-    first_runner = next(iter(draft_runners.values()))
-    sessions = [
-        GenerationSession(
-            request_id=prompt.request_id,
-            prompt_ids=prompt.prompt_ids,
-            max_new_tokens=settings["max_new_tokens"],
-            max_len=getattr(first_runner.model, "max_len", 32768),
-            eos_token_ids=eos_token_ids,
-        )
-        for prompt in prompts
-    ]
-    official_state = (
-        OfficialSpecEdgeDraftState(
-            max_batch_size=max(1, len(sessions)),
-            draft_worker_id="specedge-official-draft",
-        )
-        if settings.get("specedge_official", True)
-        else None
-    )
-    planning_policy = SpecEdgePipelinePlanningPolicy(
-        min_depth=int(method_config.get("min_depth", 1)),
-        max_depth=int(method_config.get("max_depth", 8)),
-        initial_depth=int(budget.max_tokens),
-        official_state=official_state,
-    )
-    candidate_strategy = (
-        SpecEdgeOfficialCandidateStrategy(
-            state=official_state,
-            default_max_budget=settings["tree_max_budget"],
-            default_max_branch_width=settings["tree_branch_width"],
-        )
-        if official_state is not None
-        else SpecEdgeTreeCandidateStrategy(
-            default_max_budget=settings["tree_max_budget"],
-            default_max_branch_width=settings["tree_branch_width"],
-        )
-    )
-    acceptance_policy = (
-        SpecEdgeOfficialAcceptancePolicy(state=official_state)
-        if official_state is not None
-        else SpecEdgeTreeAcceptancePolicy()
-    )
-    proactive_policy = (
-        SpecEdgeOfficialProactiveDraftPolicy(
-            state=official_state,
-            default_max_depth=settings["pipeline_proactive_depth"],
-            default_max_branch_width=settings["tree_branch_width"],
-            default_max_budget=settings["tree_max_budget"],
-        )
-        if official_state is not None
-        else SpecEdgeProactiveDraftPolicy(
-            default_max_depth=settings["pipeline_proactive_depth"],
-            default_max_branch_width=settings["tree_branch_width"],
-            default_max_budget=settings["tree_max_budget"],
-        )
-    )
-    requested_tree_verify_mode = method_config.get(
-        "target_tree_verify_mode",
-        settings.get("target_tree_verify_mode"),
-    )
-    target_tree_verify_mode = _resolve_target_tree_verify_mode(
-        requested_tree_verify_mode,
-        len(prompts),
-    )
-    method_config = {
-        **dict(method_config),
-        "official_specedge_state": official_state is not None,
-        "target_tree_verify_mode": target_tree_verify_mode,
-        "target_tree_verify_mode_requested": requested_tree_verify_mode,
+def _specedge_method_config(settings: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "min_depth": settings["pipeline_min_depth"],
+        "max_depth": settings["pipeline_max_depth"],
+        "max_branch_width": settings["tree_branch_width"],
+        "max_budget": settings["tree_max_budget"],
+        "proactive_enabled": settings["specedge_proactive_enabled"],
+        "proactive_max_depth": settings["pipeline_proactive_depth"],
+        "proactive_branch_width": settings["tree_branch_width"],
+        "proactive_max_budget": settings["tree_max_budget"],
+        "disable_bonus": False,
+        "force_root_guard": settings["specedge_force_root_guard"],
+        "guard_tree_root_mismatch": settings["specedge_guard_tree_root_mismatch"],
+        "root_guard_substitute_only": settings["specedge_root_guard_substitute_only"],
+        "force_tree_choice_guard": settings["specedge_force_tree_choice_guard"],
+        "proactive_force_root_guard": settings["specedge_proactive_force_root_guard"],
+        "proactive_force_tree_choice_guard": settings["specedge_proactive_force_tree_choice_guard"],
+        "repair_tree_path_choices": settings["specedge_repair_tree_path_choices"],
+        "repair_tree_branch_choices": settings["specedge_repair_tree_branch_choices"],
+        "repair_tree_mismatch_choices": settings["specedge_repair_tree_mismatch_choices"],
+        "repair_tree_single_child_choices": settings["specedge_repair_tree_single_child_choices"],
+        "repair_tree_leaf_bonus_choices": settings["specedge_repair_tree_leaf_bonus_choices"],
+        "repair_tree_path_include_root": settings["specedge_repair_tree_path_include_root"],
+        "target_tree_verify_mode": settings["target_tree_verify_mode"],
     }
-    engine = AsyncPipelineRuntimeEngine(
-        candidate_strategy=candidate_strategy,
-        acceptance_policy=acceptance_policy,
-        scheduler=RoundRobinRequestScheduler(default_budget=budget),
-        verifier=verifier,
-        proactive_policy=proactive_policy,
-        reconcile_policy=SpecEdgeOfficialReconcilePolicy(state=official_state)
-        if official_state is not None
-        else SpecEdgeReconcilePolicy(),
-        planning_policy=planning_policy,
-        timing_recorder=recorder,
-    )
-    result = engine.run(
-        run_id=f"{settings['run_id']}:{method}",
-        sessions=sessions,
-        draft_runners=draft_runners,
-        context=RuntimeContext(
-            run_config={
-                "method": method,
-                "run_id": f"{settings['run_id']}:{method}",
-                "target_session_run_id": f"{settings['target_session_namespace']}:{method}",
-                "target_tree_verify_mode": target_tree_verify_mode,
-                "target_tree_verify_mode_requested": requested_tree_verify_mode,
-                "decoding": dict(settings.get("decoding") or {}),
-                "eos_token_ids": eos_token_ids,
-                "draft_worker_count": len(draft_runners),
-            },
-            method_config=method_config,
-            backend_info={
-                "target_placement": "a100",
-                "target_host": settings["target_url"],
-            },
+
+
+def _classic_spec_method_config(settings: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "max_budget": settings["classic_spec_max_draft_tokens"],
+        "max_branch_width": 1,
+        "classic_spec_max_draft_tokens": settings["classic_spec_max_draft_tokens"],
+        "classic_spec_allow_bonus": settings["classic_spec_allow_bonus"],
+        "classic_spec_require_sparse_q": bool(settings.get("classic_spec_require_sparse_q", False)),
+        "classic_spec_draft_distribution_transport": str(
+            settings.get("classic_spec_draft_distribution_transport") or "auto"
         ),
-    )
-    result.events.events[0:0] = list(setup_events)
-    return result
+        "decoding": dict(settings.get("classic_spec_decoding") or {}),
+        "disable_bonus": not bool(settings["classic_spec_allow_bonus"]),
+        "classic_spec_dynamic_lookahead_enabled": bool(settings.get("classic_spec_dynamic_lookahead_enabled", False)),
+        "classic_spec_dynamic_lookahead_min_tokens": int(settings.get("classic_spec_dynamic_lookahead_min_tokens", 1)),
+        "classic_spec_dynamic_lookahead_initial_tokens": int(
+            settings.get("classic_spec_dynamic_lookahead_initial_tokens", settings["classic_spec_max_draft_tokens"])
+        ),
+        "classic_spec_dynamic_lookahead_max_tokens": int(
+            settings.get("classic_spec_dynamic_lookahead_max_tokens", settings["classic_spec_max_draft_tokens"])
+        ),
+        "classic_spec_dynamic_lookahead_increase": int(settings.get("classic_spec_dynamic_lookahead_increase", 2)),
+        "classic_spec_dynamic_lookahead_decrease": int(settings.get("classic_spec_dynamic_lookahead_decrease", 1)),
+        "target_linear_verify_backend": settings["classic_spec_linear_verify_backend"]
+        or settings["target_linear_verify_backend"],
+    }
 
 
-def _run_sled_async_method(
-    *,
-    settings: dict[str, Any],
-    method: str,
-    prompts: list[PromptSpec],
-    eos_token_ids: list[int],
-    setup_events: list[PhaseEvent],
-    draft_runners: dict[str, Any],
-    verifier: Any,
-) -> RuntimeRunResult:
-    """Run paper-style SLED async drafting with one edge stream per request."""
-    if settings.get("sled_strict") and settings.get("sled_enable_fallback_release"):
-        raise ValueError("Strict sled_async cannot enable local fallback release.")
-    recorder = TimingRecorder()
-    first_runner = next(iter(draft_runners.values()))
-    sessions = [
-        GenerationSession(
-            request_id=prompt.request_id,
-            prompt_ids=prompt.prompt_ids,
-            max_new_tokens=settings["max_new_tokens"],
-            max_len=getattr(first_runner.model, "max_len", 32768),
-            eos_token_ids=eos_token_ids,
-        )
-        for prompt in prompts
-    ]
-    method_config = {
+def _sled_method_config(settings: dict[str, Any]) -> dict[str, Any]:
+    return {
         "max_budget": settings["tree_max_budget"],
         "max_branch_width": 1,
         "sled_batch_size": settings["sled_batch_size"],
@@ -1971,58 +2387,6 @@ def _run_sled_async_method(
         "sled_queue_pad_to_max_length": settings["sled_queue_pad_to_max_length"],
         "sled_strict": settings["sled_strict"],
     }
-    budget = DraftBudget(max_tokens=settings["sled_max_speculation_tokens"], max_branches=1)
-    planning_policy = SLEDPlanningPolicy(
-        min_depth=settings["pipeline_min_depth"],
-        max_depth=settings["pipeline_max_depth"],
-        max_speculation_tokens=settings["sled_max_speculation_tokens"],
-        target_batch_size=settings["sled_batch_size"],
-        confidence_threshold=settings["sled_confidence_threshold"],
-    )
-    engine = AsyncPipelineRuntimeEngine(
-        candidate_strategy=SLEDDynamicCandidateStrategy(
-            proposal_prefix="sled-linear",
-            confidence_threshold=settings["sled_confidence_threshold"],
-        ),
-        acceptance_policy=_linear_acceptance_policy(settings),
-        scheduler=RoundRobinRequestScheduler(default_budget=budget),
-        verifier=verifier,
-        proactive_policy=SLEDAsyncDraftPolicy(
-            default_max_tokens=settings["sled_async_proactive_tokens"],
-            confidence_threshold=settings["sled_confidence_threshold"],
-        ),
-        reconcile_policy=SLEDAsyncReconcilePolicy(),
-        planning_policy=planning_policy,
-        timing_recorder=recorder,
-        max_verify_workers=max(1, min(4, len(settings.get("target_urls") or []) + int(settings["sled_retry_count"] or 0))),
-    )
-    result = engine.run(
-        run_id=f"{settings['run_id']}:{method}",
-        sessions=sessions,
-        draft_runners=draft_runners,
-        context=RuntimeContext(
-            run_config={
-                "run_id": f"{settings['run_id']}:{method}",
-                "target_session_run_id": f"{settings['target_session_namespace']}:{method}",
-                "target_linear_verify_backend": settings["target_linear_verify_backend"],
-                "target_linear_batch_session_max_group_size": settings[
-                    "target_linear_batch_session_max_group_size"
-                ],
-                "decoding": dict(settings.get("decoding") or {}),
-                "method": method,
-                "eos_token_ids": eos_token_ids,
-                "draft_worker_count": len(draft_runners),
-            },
-            method_config=method_config,
-            backend_info={
-                "target_placement": "a100",
-                "target_host": settings["target_url"],
-                "target_urls": list(settings.get("target_urls") or [settings["target_url"]]),
-            },
-        ),
-    )
-    result.events.events[0:0] = list(setup_events)
-    return result
 
 
 def _transport_profile(settings: dict[str, Any]) -> TransportProfile:
@@ -2053,18 +2417,7 @@ def _validate_target_only_backend(settings: dict[str, Any], response: Any) -> No
     metadata = dict(getattr(response, "metadata", {}) or {})
     timing = dict(getattr(response, "timing", {}) or {})
     actual = str(metadata.get("target_only_backend") or timing.get("target_generate_mode") or "").strip().lower()
-    aliases = {
-        "plain_hf_full_prefill": {"plain_hf_full_prefill", "hf_full_prefill", "plain_full_prefill"},
-        "hf_full_prefill": {"plain_hf_full_prefill", "hf_full_prefill", "plain_full_prefill"},
-        "plain_full_prefill": {"plain_hf_full_prefill", "hf_full_prefill", "plain_full_prefill"},
-        "qwen3_graph_cached": {"target_only_kv_decode", "qwen3_graph_cached", "graph_cached", "graph_greedy"},
-        "graph_cached": {"target_only_kv_decode", "qwen3_graph_cached", "graph_cached", "graph_greedy"},
-        "graph_greedy": {"target_only_kv_decode", "qwen3_graph_cached", "graph_cached", "graph_greedy"},
-        "target_only_kv_decode": {"target_only_kv_decode", "qwen3_graph_cached", "graph_cached", "graph_greedy"},
-        "kv_decode": {"target_only_kv_decode", "qwen3_graph_cached", "graph_cached", "graph_greedy"},
-        "greedy_next_token_loop": {"greedy_next_token_loop"},
-    }
-    if expected in aliases and actual not in aliases[expected]:
+    if not target_only_backend_matches(expected, actual):
         raise RuntimeError(
             "Target-only backend mismatch: "
             f"requested {expected!r}, but A100 service returned {actual!r}. "

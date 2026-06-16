@@ -10,12 +10,17 @@ POST /verify_tree 和 POST /generate_greedy。
 import argparse
 import json
 import os
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from time import perf_counter_ns
 from typing import Any
 
 from specplatform.model import load_causal_lm_runner
+from specplatform.verification.binary_q import (
+    BINARY_Q_CONTENT_TYPE,
+    decode_batch_request_binary_q,
+    decode_linear_request_binary_q,
+)
 from specplatform.verification import (
     BatchVerifyItem,
     BatchVerifyRequest,
@@ -29,7 +34,54 @@ from specplatform.verification import (
     TreeVerifier,
     TreeVerifyRequest,
     TreeVerifyResponse,
+    normalize_target_only_baseline,
+    sample_index_from_distribution,
+    sampling_config_from_metadata,
+    sampling_distribution_from_logits,
+    sampling_rng_for_key,
+    target_only_sampling_baseline_enabled,
 )
+
+
+@dataclass
+class TargetVerifyComponents:
+    """A100-side verifier components and request router."""
+
+    greedy_linear_verifier: LinearVerifier
+    tree_verifier: TreeVerifier
+    sampling_linear_verifier: SamplingLinearVerifier | None = None
+
+    def __post_init__(self) -> None:
+        if self.sampling_linear_verifier is None:
+            self.sampling_linear_verifier = self.greedy_linear_verifier  # type: ignore[assignment]
+
+    def linear_verifier_for_request(self, request: LinearVerifyRequest) -> Any:
+        if _is_sampling_linear_request(request):
+            return self.sampling_linear_verifier
+        return self.greedy_linear_verifier
+
+    def verify_linear_request(self, request: LinearVerifyRequest) -> Any:
+        return self.linear_verifier_for_request(request).verify_request(request)
+
+    def verify_linear_requests(
+        self,
+        requests: list[LinearVerifyRequest],
+        *,
+        batch_id: str | None = None,
+    ) -> list[Any]:
+        if not requests:
+            return []
+        if all(not _is_sampling_linear_request(request) for request in requests):
+            return self.greedy_linear_verifier.verify_requests_batch(
+                requests,
+                batch_id=batch_id,
+            )
+        if all(_is_sampling_linear_request(request) for request in requests):
+            verifier = self.sampling_linear_verifier
+            batch_verify = getattr(verifier, "verify_requests_batch", None)
+            if callable(batch_verify):
+                return batch_verify(requests, batch_id=batch_id)
+        return [self.verify_linear_request(request) for request in requests]
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -57,12 +109,23 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def make_handler(
-    linear_verifier: LinearVerifier,
-    tree_verifier: TreeVerifier,
+    linear_verifier: LinearVerifier | TargetVerifyComponents,
+    tree_verifier: TreeVerifier | None = None,
     sampling_linear_verifier: SamplingLinearVerifier | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     """把 verifier 注入 HTTP handler；handler 自身不保存算法状态。"""
-    sampling_linear_verifier = sampling_linear_verifier or linear_verifier
+    if isinstance(linear_verifier, TargetVerifyComponents):
+        components = linear_verifier
+    else:
+        if tree_verifier is None:
+            raise ValueError("make_handler requires tree_verifier when components are not provided.")
+        components = TargetVerifyComponents(
+            greedy_linear_verifier=linear_verifier,
+            tree_verifier=tree_verifier,
+            sampling_linear_verifier=sampling_linear_verifier,
+        )
+    linear_verifier = components.greedy_linear_verifier
+    tree_verifier = components.tree_verifier
 
     class VerifyHandler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:  # noqa: N802 - http.server 固定方法名
@@ -90,19 +153,17 @@ def make_handler(
             server_start_ns = perf_counter_ns()
             try:
                 read_start_ns = perf_counter_ns()
-                raw = self._read_body()
+                raw = self._read_body_bytes()
                 read_end_ns = perf_counter_ns()
                 parse_start_ns = perf_counter_ns()
-                payload = json.loads(raw)
+                if self._is_binary_q_request():
+                    verify_request = decode_linear_request_binary_q(raw)
+                else:
+                    payload = json.loads(raw.decode("utf-8"))
+                    verify_request = LinearVerifyRequest.from_dict(payload)
                 parse_end_ns = perf_counter_ns()
-                verify_request = LinearVerifyRequest.from_dict(payload)
                 verify_start_ns = perf_counter_ns()
-                verifier = _linear_verifier_for_request(
-                    verify_request,
-                    greedy_verifier=linear_verifier,
-                    sampling_verifier=sampling_linear_verifier,
-                )
-                response = verifier.verify_request(verify_request)
+                response = components.verify_linear_request(verify_request)
                 verify_end_ns = perf_counter_ns()
                 timing = {
                     **dict(response.timing),
@@ -114,13 +175,9 @@ def make_handler(
                     "batch_size": 1,
                     "verify_total_ms": _duration_ms(verify_start_ns, verify_end_ns),
                 }
-                response = replace(response, timing=timing)
-                serialize_start_ns = perf_counter_ns()
-                _ = json.dumps(response.to_dict(), ensure_ascii=False).encode("utf-8")
-                serialize_end_ns = perf_counter_ns()
-                timing["response_serialize_ms"] = _duration_ms(serialize_start_ns, serialize_end_ns)
+                timing["response_serialize_single_pass"] = True
                 timing["server_total_ms"] = _duration_ms(server_start_ns, perf_counter_ns())
-                self._send_json(replace(response, timing=timing).to_dict(), status=200)
+                self._send_json(_linear_response_payload(response, timing), status=200)
             except Exception as exc:  # pragma: no cover - 服务脚本兜底返回错误
                 self._send_json({"error": str(exc)}, status=500)
 
@@ -128,33 +185,26 @@ def make_handler(
             server_start_ns = perf_counter_ns()
             try:
                 read_start_ns = perf_counter_ns()
-                raw = self._read_body()
+                raw = self._read_body_bytes()
                 read_end_ns = perf_counter_ns()
                 parse_start_ns = perf_counter_ns()
-                payload = json.loads(raw)
+                if self._is_binary_q_request():
+                    batch_request = decode_batch_request_binary_q(raw)
+                else:
+                    payload = json.loads(raw.decode("utf-8"))
+                    batch_request = BatchVerifyRequest.from_dict(payload)
                 parse_end_ns = perf_counter_ns()
-                batch_request = BatchVerifyRequest.from_dict(payload)
                 verify_start_ns = perf_counter_ns()
                 linear_requests: list[LinearVerifyRequest] = []
                 for item in batch_request.items:
                     if item.kind != "linear" or not isinstance(item.request, LinearVerifyRequest):
                         raise ValueError("POST /verify_linear_batch only accepts linear items.")
                     linear_requests.append(item.request)
-                if any(_is_sampling_linear_request(request) for request in linear_requests):
-                    responses = [
-                        _linear_verifier_for_request(
-                            request,
-                            greedy_verifier=linear_verifier,
-                            sampling_verifier=sampling_linear_verifier,
-                        ).verify_request(request)
-                        for request in linear_requests
-                    ]
-                else:
-                    responses = linear_verifier.verify_requests_batch(
-                        linear_requests,
-                        batch_id=batch_request.batch_id,
-                    )
-                results: list[BatchVerifyResultItem] = []
+                responses = components.verify_linear_requests(
+                    linear_requests,
+                    batch_id=batch_request.batch_id,
+                )
+                results: list[dict[str, Any]] = []
                 for index, response in enumerate(responses):
                     timing = {
                         **dict(response.timing),
@@ -166,12 +216,7 @@ def make_handler(
                         "batch_index": index,
                         "verify_total_ms": float(response.timing.get("target_forward_total_ms") or 0.0),
                     }
-                    results.append(
-                        BatchVerifyResultItem(
-                            kind="linear",
-                            response=replace(response, timing=timing),
-                        )
-                    )
+                    results.append({"kind": "linear", "response": _linear_response_payload(response, timing)})
                 verify_end_ns = perf_counter_ns()
                 timing = {
                     "request_read_ms": _duration_ms(read_start_ns, read_end_ns),
@@ -185,18 +230,17 @@ def make_handler(
                     "tree_forward_batch_kind": "not_applicable",
                     "linear_forward_batch_kind": _linear_forward_batch_kind(responses),
                 }
-                response = BatchVerifyResponse(
-                    batch_id=batch_request.batch_id,
-                    results=results,
-                    metadata={"kind": "linear"},
-                    timing=timing,
-                )
-                serialize_start_ns = perf_counter_ns()
-                _ = json.dumps(response.to_dict(), ensure_ascii=False).encode("utf-8")
-                serialize_end_ns = perf_counter_ns()
-                timing["response_serialize_ms"] = _duration_ms(serialize_start_ns, serialize_end_ns)
+                timing["response_serialize_single_pass"] = True
                 timing["server_batch_total_ms"] = _duration_ms(server_start_ns, perf_counter_ns())
-                self._send_json(replace(response, timing=timing).to_dict(), status=200)
+                self._send_json(
+                    {
+                        "batch_id": batch_request.batch_id,
+                        "results": results,
+                        "metadata": {"kind": "linear"},
+                        "timing": timing,
+                    },
+                    status=200,
+                )
             except Exception as exc:  # pragma: no cover - 服务脚本兜底返回错误
                 self._send_json({"error": str(exc)}, status=500)
 
@@ -353,9 +397,13 @@ def make_handler(
                     {
                         "status": "ok",
                         "linear_backend": linear_verifier.backend_name,
+                        "sampling_linear_backend": components.sampling_linear_verifier.backend_name
+                        if components.sampling_linear_verifier is not None
+                        else None,
                         "tree_backend": tree_verifier.backend_name,
                         "model_backend": linear_verifier.metadata.get("model_backend"),
                         "model_backend_capabilities": linear_verifier.metadata.get("model_backend_capabilities"),
+                        **_classic_spec_official_sampling_capabilities(components),
                         "qwen3_graph_env": _qwen3_graph_env(),
                         "request_metadata_backend_override": True,
                         "supports_reset_cache": _model_reset_supported(linear_verifier.model),
@@ -398,6 +446,14 @@ def make_handler(
             content_length = int(self.headers.get("Content-Length", "0"))
             return self.rfile.read(content_length).decode("utf-8")
 
+        def _read_body_bytes(self) -> bytes:
+            content_length = int(self.headers.get("Content-Length", "0"))
+            return self.rfile.read(content_length)
+
+        def _is_binary_q_request(self) -> bool:
+            content_type = str(self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            return content_type == BINARY_Q_CONTENT_TYPE
+
         def _send_json(self, payload: dict[str, Any], *, status: int) -> None:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
@@ -411,6 +467,35 @@ def make_handler(
             print(f"{self.address_string()} - {format % args}")
 
     return VerifyHandler
+
+
+def _linear_response_payload(response: LinearVerifyResponse, timing: dict[str, Any]) -> dict[str, Any]:
+    """Build the public LinearVerifyResponse JSON shape without dataclass copies."""
+    return {
+        "request_id": response.request_id,
+        "proposal_id": response.proposal_id,
+        "accepted_prefix_len": int(response.accepted_prefix_len),
+        "verified_tokens": [int(token_id) for token_id in response.verified_tokens],
+        "correction_token": response.correction_token,
+        "bonus_token": response.bonus_token,
+        "decoding": dict(response.decoding),
+        "metadata": dict(response.metadata),
+        "timing": dict(timing),
+    }
+
+
+def _classic_spec_official_sampling_capabilities(components: TargetVerifyComponents) -> dict[str, Any]:
+    """Capabilities that prove this service can run official classic sampling paths."""
+    return {
+        "classic_spec_official_sampling": True,
+        "supports_sampling_linear_verify": components.sampling_linear_verifier is not None,
+        "supports_sampling_parallel_target_verify": True,
+        "supports_tensor_native_sampling_verify": True,
+        "supports_target_only_sampling": True,
+        "supports_correction_token_schema": True,
+        "supports_sparse_draft_distributions": True,
+        "supports_binary_sparse_draft_distributions": True,
+    }
 
 
 def _commit_tree_target_session(
@@ -472,6 +557,8 @@ def _generate_greedy(verifier: TreeVerifier, request: GreedyGenerateRequest) -> 
     if not request.prefix_ids:
         raise ValueError("Greedy generation requires a non-empty prefix.")
     baseline_mode = _target_only_baseline_mode(request)
+    if target_only_sampling_baseline_enabled(baseline_mode):
+        return _generate_target_only_sampling(verifier.model, request, baseline_mode=baseline_mode)
     if baseline_mode in {"plain_hf_full_prefill", "hf_full_prefill", "plain_full_prefill"}:
         return _generate_greedy_plain_hf_full_prefill(verifier.model, request)
     graph_generator = getattr(verifier.model, "generate_greedy_tokens_graph", None)
@@ -524,13 +611,96 @@ def _generate_greedy(verifier: TreeVerifier, request: GreedyGenerateRequest) -> 
     )
 
 
+def _generate_target_only_sampling(
+    model_runner: Any,
+    request: GreedyGenerateRequest,
+    *,
+    baseline_mode: str = "target_only_sampling",
+) -> GreedyGenerateResponse:
+    """Run target-only generation from the same sampling distribution used by classic_spec."""
+    metadata = dict(request.metadata)
+    decoding = {
+        **dict(metadata.get("decoding") or {}),
+        "mode": "sampling",
+    }
+    metadata["decoding"] = decoding
+    config = sampling_config_from_metadata(metadata)
+    rng = sampling_rng_for_key(config, request.request_id, "target_only_sampling")
+    eos_token_ids = set(request.eos_token_ids)
+    working_prefix = [int(token_id) for token_id in request.prefix_ids]
+    generated: list[int] = []
+    forward_events: list[dict[str, Any]] = []
+    sample_trace: list[dict[str, Any]] = []
+    stop_reason = None
+    next_token_logits = getattr(model_runner, "next_token_logits", None)
+    if not callable(next_token_logits):
+        raise ValueError("target_only_sampling requires model.next_token_logits().")
+    start_total_ns = perf_counter_ns()
+    for index in range(max(0, int(request.max_new_tokens))):
+        start_ns = perf_counter_ns()
+        probs = sampling_distribution_from_logits(next_token_logits(working_prefix), config)
+        token_id = sample_index_from_distribution(probs, rng)
+        token_prob = float(probs[token_id])
+        end_ns = perf_counter_ns()
+        generated.append(int(token_id))
+        sample_trace.append(
+            {
+                "index": index,
+                "prefix_len": len(working_prefix),
+                "token_id": int(token_id),
+                "target_prob": token_prob,
+            }
+        )
+        forward_events.append(
+            {
+                "index": index,
+                "kind": "target_only_sampling",
+                "prefix_len": len(working_prefix),
+                "token_id": int(token_id),
+                "target_prob": token_prob,
+                "start_ns": start_ns,
+                "end_ns": end_ns,
+                "duration_ms": _duration_ms(start_ns, end_ns),
+                "decoding": config.to_dict(),
+            }
+        )
+        working_prefix.append(int(token_id))
+        if int(token_id) in eos_token_ids:
+            stop_reason = "eos"
+            break
+    if stop_reason is None:
+        stop_reason = "length"
+    end_total_ns = perf_counter_ns()
+    return GreedyGenerateResponse(
+        request_id=request.request_id,
+        generated_tokens=generated,
+        metadata={
+            "target_only_backend": "target_only_sampling",
+            "target_only_baseline_mode": baseline_mode,
+            "target_only_cache_decode": False,
+            "target_only_sampling": True,
+            "decoding_mode": "sampling",
+            "decoding": config.to_dict(),
+            "sampling_trace": sample_trace,
+            "fixed_seed_reproducible": config.seed is not None,
+        },
+        stop_reason=stop_reason,
+        timing={
+            "target_forward_events": forward_events,
+            "target_forward_total_ms": sum(float(event["duration_ms"]) for event in forward_events),
+            "target_generate_mode": "target_only_sampling",
+            "target_generate_total_ms": _duration_ms(start_total_ns, end_total_ns),
+        },
+    )
+
+
 def _target_only_baseline_mode(request: GreedyGenerateRequest) -> str:
     raw = request.metadata.get("target_only_baseline")
     if raw is None:
         raw = request.metadata.get("target_only_backend")
     if raw is None:
         raw = os.environ.get("SPECPLATFORM_TARGET_ONLY_BASELINE")
-    return str(raw or "greedy_next_token_loop").strip().lower()
+    return normalize_target_only_baseline(raw)
 
 
 def _generate_greedy_plain_hf_full_prefill(model_runner: Any, request: GreedyGenerateRequest) -> GreedyGenerateResponse:
@@ -798,17 +968,6 @@ def _linear_forward_batch_kind(responses: list[LinearVerifyResponse]) -> str:
         for kind in response.timing.get("linear_forward_batch_kinds", []):
             kinds.add(str(kind))
     return ",".join(sorted(kinds)) if kinds else "unknown"
-
-
-def _linear_verifier_for_request(
-    request: LinearVerifyRequest,
-    *,
-    greedy_verifier: LinearVerifier,
-    sampling_verifier: SamplingLinearVerifier,
-) -> Any:
-    if _is_sampling_linear_request(request):
-        return sampling_verifier
-    return greedy_verifier
 
 
 def _is_sampling_linear_request(request: LinearVerifyRequest) -> bool:

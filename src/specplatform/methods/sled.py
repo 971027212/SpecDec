@@ -18,6 +18,7 @@ from specplatform.methods.planning_math import (
     _worker_latency_ms,
     _worker_ms_per_token,
 )
+from specplatform.verification.session import linear_target_session_request_metadata
 
 
 @dataclass
@@ -68,15 +69,7 @@ class SLEDDynamicCandidateStrategy(CandidateStrategy):
             metadata["decoding"] = decoding
             if decoding.get("mode") is not None:
                 metadata["decoding_mode"] = decoding["mode"]
-        run_id = _target_session_run_id(context)
-        if run_id is not None:
-            metadata["target_session_run_id"] = str(run_id)
-        verify_backend = _target_linear_verify_backend(context)
-        if verify_backend:
-            metadata["linear_verify_backend"] = str(verify_backend)
-        max_group_size = _target_linear_batch_session_max_group_size(context)
-        if max_group_size is not None:
-            metadata["linear_batch_session_max_group_size"] = int(max_group_size)
+        metadata.update(linear_target_session_request_metadata(context))
         runner_id = str(metadata.get("runner_id") or "draft")
         proposal_id = f"{self.proposal_prefix}:{session.request_id}:{session.step_idx}:{runner_id}"
 
@@ -162,15 +155,7 @@ class SLEDAsyncDraftPolicy(ProactiveDraftPolicy):
                 "parent_proposal_id": proposal.proposal_id,
             }
         )
-        run_id = _target_session_run_id(context) or proposal.metadata.get("target_session_run_id")
-        if run_id is not None:
-            metadata["target_session_run_id"] = str(run_id)
-        verify_backend = _target_linear_verify_backend(context) or proposal.metadata.get("linear_verify_backend")
-        if verify_backend:
-            metadata["linear_verify_backend"] = str(verify_backend)
-        max_group_size = _target_linear_batch_session_max_group_size(context)
-        if max_group_size is not None:
-            metadata["linear_batch_session_max_group_size"] = int(max_group_size)
+        metadata.update(linear_target_session_request_metadata(context, proposal.metadata))
         runner_id = str(metadata.get("runner_id") or proposal.worker_id or "draft")
         proposal_id = f"{self.proposal_prefix}:{session.request_id}:{session.step_idx}:{proposal.proposal_id}"
         return CandidateProposal(
@@ -477,27 +462,6 @@ def _confidence_threshold(
     if threshold < 0.0 or threshold > 1.0:
         raise ValueError("SLED confidence_threshold must be in [0, 1].")
     return threshold
-
-
-def _target_session_run_id(context: RuntimeContext) -> Any:
-    """Return the A100 target-session namespace for this invocation."""
-    return context.run_config.get("target_session_run_id") or context.run_config.get("run_id")
-
-
-def _target_linear_batch_session_max_group_size(context: RuntimeContext) -> Any:
-    """Return an optional target-backend diagnostic batch-session group size."""
-    raw = context.run_config.get("target_linear_batch_session_max_group_size")
-    if raw is None:
-        raw = context.method_config.get("target_linear_batch_session_max_group_size")
-    return raw
-
-
-def _target_linear_verify_backend(context: RuntimeContext) -> Any:
-    """Return an optional target-backend linear verify mode."""
-    raw = context.run_config.get("target_linear_verify_backend")
-    if raw is None:
-        raw = context.method_config.get("target_linear_verify_backend")
-    return raw
 
 
 def _decoding_from_context(context: RuntimeContext, metadata: dict[str, Any]) -> dict[str, Any]:

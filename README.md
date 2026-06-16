@@ -10,6 +10,10 @@ sled_async
 dip_sd
 ```
 
+The public method registry also includes `classic_spec`, a clean classic
+linear speculative-decoding recipe. It is not part of the default fast
+comparison unless explicitly requested with `--methods`.
+
 `linear` and `tree` remain in `src/specplatform` as internal proposal and
 verification infrastructure. They are not public experiment methods.
 
@@ -73,6 +77,15 @@ src/specplatform/
 tests/
   runner, matrix, backend, timing, SpecEdge, SLED, DIP-SD, and A100 service tests
 ```
+
+Method recipes are registered in `src/specplatform/methods/registry.py` so
+draft, verification, scheduling, acceptance, and runtime components can be
+composed without adding more runner-level method lists.
+
+Reusable cross-device system optimizations are documented in
+`PLATFORM_CAPABILITIES.md`. New methods should reuse those platform
+capabilities before adding method-local transport, target-session, batching, or
+payload code.
 
 Large experiment outputs, transfer bundles, Python caches, local models, and
 local environment files are ignored by Git. Reports are also kept local by

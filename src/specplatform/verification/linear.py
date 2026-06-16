@@ -50,6 +50,7 @@ class LinearVerifier(VerifierBackend):
             shape=proposal.shape,
             accepted_prefix_len=response.accepted_prefix_len,
             verified_tokens=list(response.verified_tokens),
+            correction_token=response.correction_token,
             bonus_token=response.bonus_token,
             timing=dict(response.timing),
             payload=response.to_dict(),
@@ -137,6 +138,10 @@ def _validate_response_for_request(
         raise ValueError("accepted_prefix_len exceeds draft token length.")
     if len(response.verified_tokens) < response.accepted_prefix_len:
         raise ValueError("verified_tokens shorter than accepted prefix.")
+    if response.correction_token is not None and response.bonus_token is not None:
+        raise ValueError("LinearVerifyResponse cannot contain both correction_token and bonus_token.")
+    if response.correction_token is not None and response.accepted_prefix_len == len(request.draft_tokens):
+        raise ValueError("Verifier returned correction_token without rejecting a draft token.")
     if (
         not request.allow_bonus
         and response.bonus_token is not None

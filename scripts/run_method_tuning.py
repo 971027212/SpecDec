@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-"""Tune SpecEdge, SLED, and DiP-SD before a four-method comparison run.
+"""Tune classic_spec, SpecEdge, SLED, and DiP-SD before comparison runs.
 
 This runner expands method-specific tuning grids into ordinary
 ``3090_specedge_smoke.py`` configs.  It keeps the fairness envelope fixed
@@ -21,6 +21,8 @@ from typing import Any
 import yaml
 
 from specplatform.config import load_config
+from specplatform.methods import DEFAULT_METHOD_REGISTRY
+from specplatform.verification import apply_target_only_sampling_baseline_config
 
 
 NETWORK_PROFILES: dict[str, dict[str, Any]] = {
@@ -29,12 +31,20 @@ NETWORK_PROFILES: dict[str, dict[str, Any]] = {
     "high_rtt": {"mode": "observe", "rtt_ms": 80.0},
 }
 
-TUNED_METHODS = ("specedge_pipeline", "sled_async", "dip_sd")
+TUNED_METHODS = ("classic_spec", "specedge_pipeline", "sled_async", "dip_sd")
+LOCKED_COMPARE_METHODS = ("specedge_pipeline", "sled_async", "dip_sd")
+TARGET_ONLY_SAMPLING_BASELINE_CAPABILITY = "target_only_sampling_baseline"
+TARGET_ONLY_SAMPLING_BASELINE_METHODS = DEFAULT_METHOD_REGISTRY.method_names_with_platform_capability(
+    TARGET_ONLY_SAMPLING_BASELINE_CAPABILITY
+)
+TARGET_ONLY_SAMPLING_BASELINE_CONFIG_PREFIXES = DEFAULT_METHOD_REGISTRY.config_prefixes_with_platform_capability(
+    TARGET_ONLY_SAMPLING_BASELINE_CAPABILITY
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Run per-method tuning before target-only/SpecEdge/SLED/DIP-SD comparison."
+        description="Run per-method tuning before target-only/classic/SpecEdge/SLED/DIP-SD comparison."
     )
     parser.add_argument("--base-config", default="configs/four_method_compare_1xa100.yaml")
     parser.add_argument("--output-dir", default="experiments/four_method_tuning/latest")
@@ -53,6 +63,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--stream-candidate-output", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--max-candidates-per-method", type=int, default=None)
+
+    parser.add_argument("--classic-spec-top-ks", default="32,64,128")
+    parser.add_argument("--classic-spec-max-draft-tokens", default="2,3,4,6")
+    parser.add_argument("--classic-spec-initial-draft-tokens", default="1,2,3")
+    parser.add_argument("--classic-spec-dynamic-max-tokens", default="2,3,4,6")
+    parser.add_argument("--classic-spec-dynamic-enabled", default="true")
+    parser.add_argument("--classic-spec-linear-verify-backends", default="session_block")
 
     parser.add_argument("--specedge-depths", default="4,8")
     parser.add_argument("--specedge-branch-widths", default="4,8")
@@ -174,7 +191,9 @@ def _method_candidate_specs(
     run_root: Path,
     tuning_prompts_file: Path | None = None,
 ) -> list[dict[str, Any]]:
-    if method == "specedge_pipeline":
+    if method == "classic_spec":
+        grid = _classic_spec_grid(args)
+    elif method == "specedge_pipeline":
         grid = _specedge_grid(args)
     elif method == "sled_async":
         grid = _sled_grid(args)
@@ -252,6 +271,39 @@ def _candidate_config(
 
 
 def _apply_method_params(config: dict[str, Any], *, method: str, params: dict[str, Any]) -> None:
+    if method == "classic_spec":
+        max_draft_tokens = max(1, int(params["max_draft_tokens"]))
+        dynamic_max_tokens = max(1, min(int(params["dynamic_max_tokens"]), max_draft_tokens))
+        initial_tokens = max(1, min(int(params["initial_tokens"]), dynamic_max_tokens))
+        top_k = max(1, int(params["top_k"]))
+        decoding = {
+            "mode": "sampling",
+            "temperature": 1.0,
+            "top_p": 1.0,
+            "top_k": top_k,
+        }
+        config.setdefault("classic_spec", {})
+        config["classic_spec"]["max_draft_tokens"] = max_draft_tokens
+        config["classic_spec"]["allow_bonus"] = True
+        config["classic_spec"]["linear_verify_backend"] = str(params["linear_verify_backend"])
+        config["classic_spec"]["require_sparse_q"] = True
+        config["classic_spec"]["draft_distribution_transport"] = "sparse"
+        config["classic_spec"]["decoding"] = dict(decoding)
+        config["classic_spec"]["dynamic_lookahead"] = {
+            "enabled": bool(params["dynamic_enabled"]),
+            "min_tokens": 1,
+            "initial_tokens": initial_tokens,
+            "max_tokens": dynamic_max_tokens,
+            "increase": 1,
+            "decrease": 1,
+        }
+        apply_target_only_sampling_baseline_config(
+            config,
+            methods=[method],
+            sampling_baseline_methods=TARGET_ONLY_SAMPLING_BASELINE_METHODS,
+            method_decoding_keys=TARGET_ONLY_SAMPLING_BASELINE_CONFIG_PREFIXES,
+        )
+        return
     if method == "specedge_pipeline":
         config.setdefault("tree", {})
         config.setdefault("pipeline", {})
@@ -304,6 +356,31 @@ def _apply_method_params(config: dict[str, Any], *, method: str, params: dict[st
             config["dip_sd"]["calibration_enabled"] = False
         return
     raise ValueError(f"Unsupported tuning method: {method}")
+
+
+def _classic_spec_grid(args: argparse.Namespace) -> list[dict[str, Any]]:
+    candidates: list[dict[str, Any]] = []
+    for top_k, max_draft_tokens, initial_tokens, dynamic_max_tokens, dynamic_enabled, backend in itertools.product(
+        _int_list(args.classic_spec_top_ks),
+        _int_list(args.classic_spec_max_draft_tokens),
+        _int_list(args.classic_spec_initial_draft_tokens),
+        _int_list(args.classic_spec_dynamic_max_tokens),
+        _bool_list(args.classic_spec_dynamic_enabled),
+        _str_list(args.classic_spec_linear_verify_backends),
+    ):
+        if dynamic_max_tokens > max_draft_tokens or initial_tokens > dynamic_max_tokens:
+            continue
+        candidates.append(
+            {
+                "top_k": top_k,
+                "max_draft_tokens": max_draft_tokens,
+                "initial_tokens": initial_tokens,
+                "dynamic_max_tokens": dynamic_max_tokens,
+                "dynamic_enabled": dynamic_enabled,
+                "linear_verify_backend": backend,
+            }
+        )
+    return candidates
 
 
 def _specedge_grid(args: argparse.Namespace) -> list[dict[str, Any]]:
@@ -477,7 +554,7 @@ def _locked_config(
     *,
     prompt_split: dict[str, Any],
 ) -> dict[str, Any] | None:
-    if not all(method in best_rows for method in TUNED_METHODS):
+    if not all(method in best_rows for method in LOCKED_COMPARE_METHODS):
         return None
     heldout_prompts_file = prompt_split.get("heldout_prompts_file")
     if heldout_prompts_file is None:
@@ -641,14 +718,20 @@ def _short_key(key: str) -> str:
         "calibration_profile": "cal",
         "confidence_threshold": "ct",
         "depth": "d",
+        "dynamic_enabled": "dyn",
+        "dynamic_max_tokens": "dmax",
+        "initial_tokens": "init",
+        "linear_verify_backend": "lvb",
         "max_budget": "mb",
         "max_draft_length": "mdl",
+        "max_draft_tokens": "mdt",
         "max_speculation_tokens": "mst",
         "official": "off",
         "proactive_depth": "pd",
         "proactive_tokens": "pt",
         "queue_max_wait_ms": "qmw",
         "solver": "sol",
+        "top_k": "tk",
     }.get(key, f"{key}=")
 
 
