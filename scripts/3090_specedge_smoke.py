@@ -34,10 +34,6 @@ from specplatform.methods import (
     GreedyPrefixAcceptancePolicy,
     LinearCandidateStrategy,
     OfficialSpecEdgeDraftState,
-    SLEDAsyncDraftPolicy,
-    SLEDAsyncReconcilePolicy,
-    SLEDDynamicCandidateStrategy,
-    SLEDPlanningPolicy,
     SamplingPrefixAcceptancePolicy,
     SpecEdgeOfficialAcceptancePolicy,
     SpecEdgeOfficialCandidateStrategy,
@@ -48,6 +44,7 @@ from specplatform.methods import (
     SpecEdgeReconcilePolicy,
     SpecEdgeTreeAcceptancePolicy,
     SpecEdgeTreeCandidateStrategy,
+    build_sled_async_method_components,
 )
 from specplatform.methods.dip_sd.calibration import calibration_from_events, recommended_method_config_from_profile
 from specplatform.methods.dip_sd.model import DiPSDModelConfig
@@ -1971,28 +1968,23 @@ def _run_sled_async_method(
         "sled_queue_pad_to_max_length": settings["sled_queue_pad_to_max_length"],
         "sled_strict": settings["sled_strict"],
     }
-    budget = DraftBudget(max_tokens=settings["sled_max_speculation_tokens"], max_branches=1)
-    planning_policy = SLEDPlanningPolicy(
+    components = build_sled_async_method_components(
+        max_speculation_tokens=settings["sled_max_speculation_tokens"],
         min_depth=settings["pipeline_min_depth"],
         max_depth=settings["pipeline_max_depth"],
-        max_speculation_tokens=settings["sled_max_speculation_tokens"],
-        target_batch_size=settings["sled_batch_size"],
+        batch_size=settings["sled_batch_size"],
         confidence_threshold=settings["sled_confidence_threshold"],
+        proactive_tokens=settings["sled_async_proactive_tokens"],
+        acceptance_policy=_linear_acceptance_policy(settings),
     )
     engine = AsyncPipelineRuntimeEngine(
-        candidate_strategy=SLEDDynamicCandidateStrategy(
-            proposal_prefix="sled-linear",
-            confidence_threshold=settings["sled_confidence_threshold"],
-        ),
-        acceptance_policy=_linear_acceptance_policy(settings),
-        scheduler=RoundRobinRequestScheduler(default_budget=budget),
+        candidate_strategy=components.candidate_strategy,
+        acceptance_policy=components.acceptance_policy,
+        scheduler=RoundRobinRequestScheduler(default_budget=components.default_budget),
         verifier=verifier,
-        proactive_policy=SLEDAsyncDraftPolicy(
-            default_max_tokens=settings["sled_async_proactive_tokens"],
-            confidence_threshold=settings["sled_confidence_threshold"],
-        ),
-        reconcile_policy=SLEDAsyncReconcilePolicy(),
-        planning_policy=planning_policy,
+        proactive_policy=components.proactive_policy,
+        reconcile_policy=components.reconcile_policy,
+        planning_policy=components.planning_policy,
         timing_recorder=recorder,
         max_verify_workers=max(1, min(4, len(settings.get("target_urls") or []) + int(settings["sled_retry_count"] or 0))),
     )

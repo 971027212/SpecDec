@@ -9,9 +9,11 @@ from specplatform.draft import DraftGeneration
 from specplatform.methods import (
     GreedyPrefixAcceptancePolicy,
     SLEDAsyncDraftPolicy,
+    SLEDAsyncMethodComponents,
     SLEDAsyncReconcilePolicy,
     SLEDDynamicCandidateStrategy,
     SLEDPlanningPolicy,
+    build_sled_async_method_components,
 )
 from specplatform.runtime import AsyncPipelineRuntimeEngine, GenerationSession
 from specplatform.runtime.draft_execution import execute_draft_jobs
@@ -172,9 +174,52 @@ class SLEDAsyncQueueTest(unittest.TestCase):
         )
 
         self.assertEqual(runner.kwargs["confidence_threshold"], 0.3)
+        self.assertEqual(results[0].proposal.shape, "linear")
         self.assertEqual(results[0].proposal.metadata["confidence_threshold"], 0.3)
+        self.assertEqual(results[0].proposal.metadata["method"], "sled_dynamic")
+        self.assertEqual(results[0].proposal.metadata["prefix_ids"], [1])
         self.assertEqual(results[0].proposal.metadata["target_session_run_id"], "namespace-a:sled_async")
         self.assertEqual(results[0].proposal.metadata["linear_batch_session_max_group_size"], 2)
+
+    def test_sled_async_components_follow_standard_speculative_interfaces(self) -> None:
+        components = build_sled_async_method_components(
+            max_speculation_tokens=6,
+            min_depth=1,
+            max_depth=8,
+            batch_size=2,
+            confidence_threshold=0.4,
+            proactive_tokens=3,
+        )
+
+        self.assertIsInstance(components, SLEDAsyncMethodComponents)
+        self.assertIsInstance(components.candidate_strategy, SLEDDynamicCandidateStrategy)
+        self.assertIsInstance(components.acceptance_policy, GreedyPrefixAcceptancePolicy)
+        self.assertIsInstance(components.proactive_policy, SLEDAsyncDraftPolicy)
+        self.assertIsInstance(components.reconcile_policy, SLEDAsyncReconcilePolicy)
+        self.assertIsInstance(components.planning_policy, SLEDPlanningPolicy)
+        self.assertEqual(components.default_budget.max_tokens, 6)
+        self.assertEqual(components.default_budget.max_branches, 1)
+
+        sessions = [
+            GenerationSession(request_id="r0", prompt_ids=[1], max_new_tokens=8, max_len=32),
+            GenerationSession(request_id="r1", prompt_ids=[1], max_new_tokens=8, max_len=32),
+        ]
+        hints = components.planning_policy.plan(
+            sessions,
+            SimpleNamespace(
+                draft_worker_ids=["edge-0", "edge-1"],
+                draft_worker_metadata={
+                    "edge-0": {"runner_id": "edge-0"},
+                    "edge-1": {"runner_id": "edge-1"},
+                },
+            ),
+            history=None,
+            context=RuntimeContext(),
+        )
+
+        self.assertEqual(hints.metadata["method_family"], "sled")
+        self.assertTrue(hints.metadata["single_edge_device_per_request"])
+        self.assertTrue(hints.metadata["shared_server_batch_verification"])
 
     def test_sled_planning_adapts_max_speculation_under_batch_pressure(self) -> None:
         sessions = [

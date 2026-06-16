@@ -1,6 +1,6 @@
 # Handoff: SpecPlatform 3090/A100
 
-Updated: 2026-06-12 UTC
+Updated: 2026-06-16 UTC
 
 This is the active handoff for the 3090/A100 speculative-decoding platform.
 Current priority is **fast three-method experiments**: SpecEdge, SLED, and
@@ -14,7 +14,7 @@ verification.
 3090 repo: /home/chajiahao/data/specDec
 A100 repo: /data/chajiahao/specDec
 branch prefix: cjh/
-worktree: dirty; do not reset
+worktree: clean after stash cleanup on 2026-06-16; do not reset
 ```
 
 Public experiment methods:
@@ -28,6 +28,36 @@ dip_sd
 
 `linear` and `tree` are internal proposal / verification infrastructure. They
 are not public experiment methods.
+
+## Restore Stashed Work
+
+The 3090 and A100 working trees were cleaned on 2026-06-16 with `git stash
+push -u` so no local work was discarded. Check stash order before applying,
+because `stash@{...}` indices can shift if new stashes are added.
+
+```bash
+cd /home/chajiahao/data/specDec
+git stash list --date=local
+git stash apply stash@{0}
+```
+
+A100 restore:
+
+```bash
+ssh a100-specdec
+cd /data/chajiahao/specDec
+git stash list --date=local
+git stash apply stash@{1}
+git stash apply stash@{0}
+```
+
+Expected stash messages from the cleanup:
+
+```text
+3090: codex-cleanup-20260616T-local-before-handoff
+A100: codex-cleanup-20260616T-a100-before-handoff
+A100: codex-cleanup-20260616T-a100-leftover-reports
+```
 
 ## Connect To A100
 

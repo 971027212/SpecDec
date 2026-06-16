@@ -1,13 +1,28 @@
 from __future__ import annotations
 
-"""SLED primitives faithful to the edge-device / server-batch paper flow."""
+"""SLED speculative-decoding method components.
+
+SLED keeps the same platform shape as standard linear speculative decoding:
+draft components emit a linear :class:`CandidateProposal`, verifier backends
+consume that proposal, and the shared greedy acceptance policy commits the
+verified prefix.  The SLED-specific pieces live in planning, confidence-gated
+draft generation, proactive tail drafting, and tail reconciliation.
+"""
 
 from dataclasses import dataclass, field
 from typing import Any
 
 from specplatform.core import AcceptResult, CandidateProposal, DraftBudget, PlanHints, RuntimeContext, VerificationResult
 from specplatform.draft import DraftGeneration
-from specplatform.methods.base import CandidateStrategy, PlanningPolicy, ProactiveDraftPolicy, ReconcilePolicy, ReconcileResult
+from specplatform.methods.base import (
+    AcceptancePolicy,
+    CandidateStrategy,
+    PlanningPolicy,
+    ProactiveDraftPolicy,
+    ReconcilePolicy,
+    ReconcileResult,
+)
+from specplatform.methods.linear import GreedyPrefixAcceptancePolicy
 from specplatform.methods.planning_math import (
     _batch_size,
     _batches_by_ready_time,
@@ -20,12 +35,84 @@ from specplatform.methods.planning_math import (
 )
 
 
+@dataclass(frozen=True)
+class SLEDAsyncMethodComponents:
+    """Composable SLED async method pieces consumed by the runtime boundary."""
+
+    candidate_strategy: CandidateStrategy
+    acceptance_policy: AcceptancePolicy
+    proactive_policy: ProactiveDraftPolicy
+    reconcile_policy: ReconcilePolicy
+    planning_policy: PlanningPolicy
+    default_budget: DraftBudget
+
+
+@dataclass(frozen=True)
+class SLEDLinearProposalBuilder:
+    """Build the standard linear proposal contract for SLED draft outputs."""
+
+    proposal_prefix: str
+    method_name: str
+
+    def build(
+        self,
+        *,
+        session: Any,
+        generation: DraftGeneration,
+        context: RuntimeContext,
+        prefix_ids: list[int],
+        remaining_tokens: int,
+        confidence_threshold: float,
+        allow_bonus: bool,
+        fallback_worker_id: str | None = None,
+        proposal_id_suffix: str | None = None,
+        fallback_metadata: dict[str, Any] | None = None,
+        extra_metadata: dict[str, Any] | None = None,
+    ) -> CandidateProposal:
+        metadata = dict(generation.metadata)
+        metadata.update(
+            {
+                "prefix_ids": [int(token_id) for token_id in prefix_ids],
+                "remaining_tokens": int(remaining_tokens),
+                "allow_bonus": bool(allow_bonus),
+                "method": self.method_name,
+                "confidence_threshold": float(confidence_threshold),
+            }
+        )
+        if extra_metadata:
+            metadata.update(dict(extra_metadata))
+        metadata["edge_device_worker_id"] = metadata.get("runner_id") or fallback_worker_id
+        _attach_decoding_metadata(metadata, context)
+        _attach_target_verify_metadata(metadata, context, fallback_metadata=fallback_metadata)
+
+        runner_id = str(metadata.get("runner_id") or fallback_worker_id or "draft")
+        suffix = str(proposal_id_suffix or runner_id)
+        proposal_id = f"{self.proposal_prefix}:{session.request_id}:{getattr(session, 'step_idx', 0)}:{suffix}"
+        return CandidateProposal(
+            proposal_id=proposal_id,
+            request_id=session.request_id,
+            worker_id=runner_id,
+            shape="linear",
+            tokens=[int(token_id) for token_id in generation.tokens],
+            draft_length=len(generation.tokens),
+            timing=dict(generation.timing),
+            metadata=metadata,
+        )
+
+
 @dataclass
 class SLEDDynamicCandidateStrategy(CandidateStrategy):
     """Generate one edge-device draft sequence with confidence-triggered stop."""
 
     proposal_prefix: str = "sled-linear"
     confidence_threshold: float = 0.5
+
+    @property
+    def proposal_builder(self) -> SLEDLinearProposalBuilder:
+        return SLEDLinearProposalBuilder(
+            proposal_prefix=self.proposal_prefix,
+            method_name="sled_dynamic",
+        )
 
     def propose(
         self,
@@ -52,43 +139,19 @@ class SLEDDynamicCandidateStrategy(CandidateStrategy):
             },
         )
 
-        metadata = dict(generation.metadata)
-        metadata["prefix_ids"] = list(session.prefix_ids)
-        metadata["remaining_tokens"] = session.remaining_tokens
-        metadata["allow_bonus"] = (
+        allow_bonus = (
             len(generation.tokens) < session.remaining_tokens
             and _config_bool(context, "sled_allow_bonus", True)
             and not _config_bool(context, "disable_bonus", False)
         )
-        metadata["method"] = "sled_dynamic"
-        metadata["confidence_threshold"] = threshold
-        metadata["edge_device_worker_id"] = metadata.get("runner_id")
-        decoding = _decoding_from_context(context, metadata)
-        if decoding:
-            metadata["decoding"] = decoding
-            if decoding.get("mode") is not None:
-                metadata["decoding_mode"] = decoding["mode"]
-        run_id = _target_session_run_id(context)
-        if run_id is not None:
-            metadata["target_session_run_id"] = str(run_id)
-        verify_backend = _target_linear_verify_backend(context)
-        if verify_backend:
-            metadata["linear_verify_backend"] = str(verify_backend)
-        max_group_size = _target_linear_batch_session_max_group_size(context)
-        if max_group_size is not None:
-            metadata["linear_batch_session_max_group_size"] = int(max_group_size)
-        runner_id = str(metadata.get("runner_id") or "draft")
-        proposal_id = f"{self.proposal_prefix}:{session.request_id}:{session.step_idx}:{runner_id}"
-
-        return CandidateProposal(
-            proposal_id=proposal_id,
-            request_id=session.request_id,
-            worker_id=metadata.get("runner_id"),
-            shape="linear",
-            tokens=list(generation.tokens),
-            draft_length=len(generation.tokens),
-            timing=dict(generation.timing),
-            metadata=metadata,
+        return self.proposal_builder.build(
+            session=session,
+            generation=generation,
+            context=context,
+            prefix_ids=list(session.prefix_ids),
+            remaining_tokens=int(session.remaining_tokens),
+            confidence_threshold=threshold,
+            allow_bonus=allow_bonus,
         )
 
 
@@ -99,6 +162,13 @@ class SLEDAsyncDraftPolicy(ProactiveDraftPolicy):
     proposal_prefix: str = "sled-proactive"
     default_max_tokens: int = 8
     confidence_threshold: float = 0.5
+
+    @property
+    def proposal_builder(self) -> SLEDLinearProposalBuilder:
+        return SLEDLinearProposalBuilder(
+            proposal_prefix=self.proposal_prefix,
+            method_name="sled_async_proactive",
+        )
 
     def propose_proactive(
         self,
@@ -150,38 +220,20 @@ class SLEDAsyncDraftPolicy(ProactiveDraftPolicy):
         if not generation.tokens:
             return None
 
-        metadata = dict(generation.metadata)
-        metadata.update(
-            {
-                "prefix_ids": proactive_prefix,
-                "remaining_tokens": remaining_tokens,
-                "allow_bonus": False,
-                "method": "sled_async_proactive",
-                "confidence_threshold": threshold,
-                "edge_device_worker_id": metadata.get("runner_id"),
+        return self.proposal_builder.build(
+            session=session,
+            generation=generation,
+            context=context,
+            prefix_ids=proactive_prefix,
+            remaining_tokens=int(remaining_tokens),
+            confidence_threshold=threshold,
+            allow_bonus=False,
+            fallback_worker_id=str(proposal.worker_id or "draft"),
+            proposal_id_suffix=proposal.proposal_id,
+            fallback_metadata=dict(proposal.metadata),
+            extra_metadata={
                 "parent_proposal_id": proposal.proposal_id,
-            }
-        )
-        run_id = _target_session_run_id(context) or proposal.metadata.get("target_session_run_id")
-        if run_id is not None:
-            metadata["target_session_run_id"] = str(run_id)
-        verify_backend = _target_linear_verify_backend(context) or proposal.metadata.get("linear_verify_backend")
-        if verify_backend:
-            metadata["linear_verify_backend"] = str(verify_backend)
-        max_group_size = _target_linear_batch_session_max_group_size(context)
-        if max_group_size is not None:
-            metadata["linear_batch_session_max_group_size"] = int(max_group_size)
-        runner_id = str(metadata.get("runner_id") or proposal.worker_id or "draft")
-        proposal_id = f"{self.proposal_prefix}:{session.request_id}:{session.step_idx}:{proposal.proposal_id}"
-        return CandidateProposal(
-            proposal_id=proposal_id,
-            request_id=session.request_id,
-            worker_id=runner_id,
-            shape="linear",
-            tokens=list(generation.tokens),
-            draft_length=len(generation.tokens),
-            timing=dict(generation.timing),
-            metadata=metadata,
+            },
         )
 
 
@@ -460,6 +512,42 @@ class SLEDPlanningPolicy(PlanningPolicy):
         return worker_id
 
 
+def build_sled_async_method_components(
+    *,
+    max_speculation_tokens: int,
+    min_depth: int = 1,
+    max_depth: int = 8,
+    batch_size: int | None = None,
+    confidence_threshold: float = 0.5,
+    proactive_tokens: int = 8,
+    acceptance_policy: AcceptancePolicy | None = None,
+) -> SLEDAsyncMethodComponents:
+    """Compose the SLED async method from platform strategy interfaces."""
+
+    budget = DraftBudget(max_tokens=max(1, int(max_speculation_tokens)), max_branches=1)
+    return SLEDAsyncMethodComponents(
+        candidate_strategy=SLEDDynamicCandidateStrategy(
+            proposal_prefix="sled-linear",
+            confidence_threshold=float(confidence_threshold),
+        ),
+        acceptance_policy=acceptance_policy or GreedyPrefixAcceptancePolicy(),
+        proactive_policy=SLEDAsyncDraftPolicy(
+            proposal_prefix="sled-proactive",
+            default_max_tokens=max(1, int(proactive_tokens)),
+            confidence_threshold=float(confidence_threshold),
+        ),
+        reconcile_policy=SLEDAsyncReconcilePolicy(),
+        planning_policy=SLEDPlanningPolicy(
+            min_depth=int(min_depth),
+            max_depth=int(max_depth),
+            max_speculation_tokens=max(1, int(max_speculation_tokens)),
+            target_batch_size=batch_size,
+            confidence_threshold=float(confidence_threshold),
+        ),
+        default_budget=budget,
+    )
+
+
 def _confidence_threshold(
     context: RuntimeContext,
     default: float,
@@ -490,6 +578,35 @@ def _target_linear_batch_session_max_group_size(context: RuntimeContext) -> Any:
     if raw is None:
         raw = context.method_config.get("target_linear_batch_session_max_group_size")
     return raw
+
+
+def _attach_decoding_metadata(metadata: dict[str, Any], context: RuntimeContext) -> None:
+    decoding = _decoding_from_context(context, metadata)
+    if not decoding:
+        return
+    metadata["decoding"] = decoding
+    if decoding.get("mode") is not None:
+        metadata["decoding_mode"] = decoding["mode"]
+
+
+def _attach_target_verify_metadata(
+    metadata: dict[str, Any],
+    context: RuntimeContext,
+    *,
+    fallback_metadata: dict[str, Any] | None = None,
+) -> None:
+    fallback = dict(fallback_metadata or {})
+    run_id = _target_session_run_id(context) or fallback.get("target_session_run_id")
+    if run_id is not None:
+        metadata["target_session_run_id"] = str(run_id)
+    verify_backend = _target_linear_verify_backend(context) or fallback.get("linear_verify_backend")
+    if verify_backend:
+        metadata["linear_verify_backend"] = str(verify_backend)
+    max_group_size = _target_linear_batch_session_max_group_size(context)
+    if max_group_size is None:
+        max_group_size = fallback.get("linear_batch_session_max_group_size")
+    if max_group_size is not None:
+        metadata["linear_batch_session_max_group_size"] = int(max_group_size)
 
 
 def _target_linear_verify_backend(context: RuntimeContext) -> Any:

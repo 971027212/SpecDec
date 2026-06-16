@@ -16,9 +16,12 @@ from specplatform.methods.dip_sd import DiPSDPlanningPolicy
 from specplatform.methods.linear import GreedyPrefixAcceptancePolicy, LinearCandidateStrategy, SamplingPrefixAcceptancePolicy
 from specplatform.methods.sled import (
     SLEDAsyncDraftPolicy,
+    SLEDAsyncMethodComponents,
     SLEDAsyncReconcilePolicy,
     SLEDDynamicCandidateStrategy,
+    SLEDLinearProposalBuilder,
     SLEDPlanningPolicy,
+    build_sled_async_method_components,
 )
 from specplatform.methods.specedge_tree import (
     SpecEdgeOfficialAcceptancePolicy,
@@ -57,8 +60,10 @@ __all__ = [
     "ReconcilePolicy",
     "ReconcileResult",
     "SLEDAsyncDraftPolicy",
+    "SLEDAsyncMethodComponents",
     "SLEDAsyncReconcilePolicy",
     "SLEDDynamicCandidateStrategy",
+    "SLEDLinearProposalBuilder",
     "SLEDPlanningPolicy",
     "SamplingPrefixAcceptancePolicy",
     "SpecEdgeOfficialAcceptancePolicy",
@@ -70,4 +75,5 @@ __all__ = [
     "SpecEdgeReconcilePolicy",
     "SpecEdgeTreeAcceptancePolicy",
     "SpecEdgeTreeCandidateStrategy",
+    "build_sled_async_method_components",
 ]
